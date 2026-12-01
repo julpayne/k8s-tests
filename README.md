@@ -24,6 +24,9 @@ baked into its image.
 <p align="center"><strong>k8s-tests: from checkouts to running checks</strong><br>
 <em>One command, one image pipeline, one Kind cluster — every stage usable on its own.</em></p>
 
+It can also replace the operator with another checkout *in place* - over the operands
+the previous one created - and check that nothing got worse: see [Upgrades](#upgrades).
+
 The harness stops at the operators: `up` also creates the `TrustyAI` module resource,
 which makes the module operator deploy the workload operator, and waits until both run
 the images it built. The resource is built in Python rather than from a manifest, so no
@@ -1520,6 +1523,11 @@ Layout:
 
 An upgrade is an operator replaced in place, and the question it has to answer is not
 "does a fresh install work" but "did anything the previous operator created get worse".
+
+<p align="center">
+  <img src="docs/upgrade-flow.svg" alt="Upgrade flow: deploy the previous checkout and seed the operands it creates, record what the cluster runs and holds, replace the operator in place with the new checkout, then compare the cluster against the snapshot - same object, conditions that were true still true, no dropped spec field, no lost ready replica, every namespace still running its pods - and write one row per kept object to reports/upgrade.html" width="900">
+</p>
+
 The flow is two runs, in this order:
 
 ```sh
@@ -1539,10 +1547,10 @@ nothing to compare.
 `test --upgrade` is `k8s-tests upgrade` plus `--section upgrade`:
 
 1. reads the cluster *before* it applies anything, and records it in `UPGRADE_SNAPSHOT`:
-   both operator images, and for every object the previous operator created its UID,
-   generation, every status condition and every spec leaf; for each operand Deployment its
-   ready/desired replicas and container images; and the pod count of every namespace
-   involved;
+   what the operators run now, what the upgrade is about to apply, and for every object the
+   previous operator created its UID, generation, every status condition and every spec
+   leaf; for each operand Deployment its ready/desired replicas and container images; and
+   the pod count of every namespace involved;
 2. derives a tag from the new checkout's commit (`upgrade-<sha>`) and refuses to proceed
    if the images it would apply are the ones already running - rebuilding over the running
    tag replaces the image on the node and leaves the pods alone;
@@ -1572,6 +1580,14 @@ nothing wrong. What the checks assert is that nothing got worse:
 An operand image that changed is expected - a new operator shipping a new operand build is
 the upgrade doing its job - so it is logged, not failed. The report is
 `reports/upgrade.html`, one row per recorded object, so a lost operand names itself.
+
+The applied images are recorded with the snapshot, so `--section upgrade` can be re-run
+later against the same snapshot - after a rebuild, or on a host whose `TAG` or image record
+has moved on - and still compares against the stack the upgrade deployed:
+
+```sh
+k8s-tests test --section upgrade                # re-compare, without upgrading again
+```
 
 The three markers are what let one check be both a standard check and an upgrade check,
 without letting an upgrade run drift into a fresh-install assumption:
