@@ -331,6 +331,9 @@ Every one is a flag and an environment variable; `k8s-tests --help` lists them a
 | `PYTEST_ARGS` | *(empty)* | Extra pytest arguments, e.g. `-m module`, `-m lmeval`, `-m adapters` or `-k evalhub` |
 | `REPORT_FILE` | `reports/report.html` | Report written by `k8s-tests test` (default and `--section all`) |
 | `ADAPTERS_REPORT_FILE` | `reports/adapters.html` | Report written by `--section adapters` |
+| `UPGRADE_SEED_REPORT_FILE` | `reports/upgrade-seed.html` | Report written by `--section upgrade-seed` |
+| `UPGRADE_REPORT_FILE` | `reports/upgrade.html` | Report written by `--section upgrade` |
+| `UPGRADE_SNAPSHOT` | `reports/upgrade-before.json` | What the previous operator ran and created, written by `k8s-tests upgrade` and read by the `upgrade_survival` checks: see [Upgrades](#upgrades) |
 | `KEEP_RESOURCES` | *(empty)* | Leave everything the run created on the cluster: see [Keeping the resources](#keeping-the-resources) |
 | `OPENSHELL` | *(empty)* | Install the OpenShell gateway and the Agent Sandbox controller after the operators in `up` (`up --openshell`) |
 | `OPENSHELL_NAMESPACE` | `openshell` | Sandbox namespace the gateway is installed into (shared workspace mode, shared with nothing else) |
@@ -1293,13 +1296,15 @@ operators.
 | `tests/lmeval/test_lmeval_network_policy.py` | an `LMEvalJob`: the operator creates one NetworkPolicy, owned by the job, admitting no ingress and one allow-all egress rule, selecting the Pod on the identity labels it also stamps there; taking any of the four identity labels off the Pod is repaired (also for a completed job, where only the Pod watch is left to trigger it); editing the policy's rules is repaired while an annotation the operator does not own is kept; and deleting the policy brings a replacement with a new UID rather than reviving the old one |
 | `tests/test_trustyai_serving_payload_capture.py` | payload capture on an installed API (`k8s-tests test --section tas-payload`, 3.7 on): installs the `InferenceService` stand-in, writes a mock `InferenceService` beside a `TrustyAIService`, and asserts the predictor's logger is that service's https sink in mode `all`, the `InferenceServicesPresent=True` / `InferenceServicesFound` condition, the module reporting the API `Available` without a restart, that a pass finding the desired logger writes nothing, and that deleting the service takes the logger and the `internal.serving.kserve.io/*` annotations back. Removes the CRD again. See [What `--section tas-payload` asserts](#what---section-tas-payload-asserts) |
 | `tests/test_trustyai_serving_optional.py` | the install with no KServe API (`k8s-tests test --section isvc-free`, 3.7 on): no `inferenceservices.serving.kserve.io` on the cluster, the module reports `KServeAvailable=False` with reason `NotInstalled` and severity `Info` and never `PreConditionFailed`, `Ready=True` with the optional API reported separately from the required `DependenciesAvailable`, no `watch` on the kind granted to the module operator's ServiceAccount, both operators restart and stay healthy, and a `TrustyAIService` reports `InferenceServicesPresent=False` with reason `ServingCRDNotFound` while its operand still runs, and deleting it finishes. See [The serving API is optional](#the-serving-api-is-optional) |
+| `tests/upgrade/test_upgrade_survival.py` | the upgrade comparison (`k8s-tests test --section upgrade`): one row per object the previous operator created - still there, the same UID, no condition that was `True` gone `False`, no spec field the previous version wrote dropped, no workload short of a ready replica - plus the operators running the images the upgrade built, the kept Deployments healthy, the re-applied CRDs still converting the kept operands through `v1alpha1`, and every namespace that had pods still running them. See [Upgrades](#upgrades) |
 | `tests/test_trustyai_service.py` | the TrustyAI service: the CRD serves `v1` and `v1alpha1` through a conversion webhook and a resource created as one reads back as the other; the operand rolls out one replica with the `trustyai-service`, `kube-rbac-proxy` and `internal-tls-proxy` containers, runs the requested image, carries the resource's schedule and storage settings, and mounts a bound claim at the requested size; `/q/health` answers `healthy` unauthenticated; `/info` needs a token and refuses one without the grant; both halves of a drift comparison upload and are counted; CompareMeans detects the shifted distribution; and a scheduled metric is listed once and deleted |
 | `tests/evalhub/test_evalhub.py` | EvalHub: the CRD serves `v1` and `v1alpha1` through a conversion webhook; the instance the tests create reads back through both versions, reports `Ready`, runs one pod with the `evalhub` and `kube-rbac-proxy` containers and the labels the Service selects on; a namespace labelled as a tenant receives the discovery and CA ConfigMaps; and `/api/v1/health` answers `200` (and `405` to non-GET methods) |
 
 Two axes select what runs, and they compose: a **directory** names a component
 (`tests/evalhub`), a **marker** names a section within it (`evalhub`, `benchmark`,
 `image_pull_grace`, `adapters`, `generation`, `isvc_free`, `tas_payload`, `module`,
-`service`, `emulator`, `workload`).
+`service`, `emulator`, `workload`, and the upgrade markers `upgrade`, `upgrade_seed`
+and `upgrade_survival`, which are documented under [Upgrades](#upgrades)).
 Every module in a component directory carries that component's marker as well as its
 own, so a section is both part of its component and runnable on its own.
 
@@ -1316,6 +1321,8 @@ k8s-tests test --adapter-pyrit                              # the same, by adapt
 k8s-tests test --section lmeval                             # just the LMEvalJob checks
 k8s-tests test --section isvc-free                          # just the no-serving-API install
 k8s-tests test --section tas-payload                        # the payload capture on an installed API
+k8s-tests test --section upgrade-seed                       # the operands an upgrade carries across, kept
+k8s-tests test --section upgrade                            # the comparison against what an upgrade recorded
 k8s-tests test --section all                                # everything except opt-in chaos, adapters included
 ```
 
@@ -1508,6 +1515,82 @@ Layout:
 `k8s-tests lint` runs `ruff check` and `ruff format --check`; `k8s-tests fmt` fixes both.
 `.github/workflows/python-lint.yaml` runs `k8s-tests lint` in CI on pushes to
 `main` and on pull requests.
+
+## Upgrades
+
+An upgrade is an operator replaced in place, and the question it has to answer is not
+"does a fresh install work" but "did anything the previous operator created get worse".
+The flow is two runs, in this order:
+
+```sh
+# 1. deploy the previous checkout, then keep the operands an upgrade must not break
+k8s-tests up --operator-repo ~/src/trustyai-service-operator
+k8s-tests test --section upgrade-seed            # keeps what it creates, always
+
+# 2. build the new checkout, apply it over the running stack, compare
+k8s-tests test --upgrade --operator-repo ~/src/trustyai-service-operator-next --release 3.7
+```
+
+`--section upgrade-seed` runs three ordinary checks - an EvalHub instance, its health
+endpoint, and a `TrustyAIService` operand - and leaves them on the cluster. It sets
+`KEEP_RESOURCES` itself: a seed run that deleted its operands would leave the upgrade with
+nothing to compare.
+
+`test --upgrade` is `k8s-tests upgrade` plus `--section upgrade`:
+
+1. reads the cluster *before* it applies anything, and records it in `UPGRADE_SNAPSHOT`:
+   both operator images, and for every object the previous operator created its UID,
+   generation, every status condition and every spec leaf; for each operand Deployment its
+   ready/desired replicas and container images; and the pod count of every namespace
+   involved;
+2. derives a tag from the new checkout's commit (`upgrade-<sha>`) and refuses to proceed
+   if the images it would apply are the ones already running - rebuilding over the running
+   tag replaces the image on the node and leaves the pods alone;
+3. builds, loads, and applies the new checkout over the running stack. The CRDs are
+   re-applied from the new checkout (that is how their conversion webhooks are upgraded),
+   the TLS secrets are reused, and *nothing* is deleted. A pre-module cluster being
+   upgraded to a modular checkout has its old operator Deployment removed first, because
+   the module operator's Deployment selects on a label the 3.5 one does not and a selector
+   cannot be changed in place;
+4. confirms both operators run the images it built;
+5. runs the `upgrade` and `upgrade_survival` checks against the recorded state.
+
+The comparison is relative, and that is the whole point. Some operands are never healthy
+on Kind - a `TrustyAIService` has no Route to report, so it is `Ready=False` and
+`Degraded=True` on every release - so asserting "healthy" would fail an upgrade that did
+nothing wrong. What the checks assert is that nothing got worse:
+
+| Rule | Failure |
+| --- | --- |
+| the object is still the same object | gone, or a different UID (recreated) |
+| a condition that was `True` is still `True` | `Ready`/`Available`/`ProvisioningSucceeded` went `False` or vanished |
+| a "bad when true" condition is still not `True` | `Degraded`/`Stalled`/`Error` appeared |
+| every spec leaf the previous version wrote is still there | a field the new CRD or operator dropped |
+| no workload lost a ready replica | `2/2` became `1/2` |
+| every namespace that had pods still has them | a workload disappeared, or a container is crash-looping or cannot pull |
+
+An operand image that changed is expected - a new operator shipping a new operand build is
+the upgrade doing its job - so it is logged, not failed. The report is
+`reports/upgrade.html`, one row per recorded object, so a lost operand names itself.
+
+The three markers are what let one check be both a standard check and an upgrade check,
+without letting an upgrade run drift into a fresh-install assumption:
+
+| Marker | Runs in | Meaning |
+| --- | --- | --- |
+| `upgrade_seed` | `--section upgrade-seed`, and a standard run | an ordinary check whose operands are worth carrying across an upgrade |
+| `upgrade` | `--section upgrade`, and a standard run | asserts about the operator itself: context-free, so it is valid before and after |
+| `upgrade_survival` | `--section upgrade` only | compares the cluster against the recorded snapshot; excluded from the standard section because it has nothing to compare there |
+
+`test_trustyai_module_cr_ready` is why the distinction exists: the module's `Ready`
+aggregates the health of every enabled service's operand, so it is `False` whenever a
+`TrustyAIService` exists - which an upgrade run keeps. It is a fresh-install check and
+carries no upgrade marker.
+
+A run that finds no operand to compare warns and continues, because the comparison is then
+vacuous: `k8s-tests upgrade` on a cluster whose seed run deleted its resources upgrades
+perfectly and proves nothing. `k8s-tests test --section upgrade-seed` before it is the
+answer.
 
 ## GitHub Actions
 

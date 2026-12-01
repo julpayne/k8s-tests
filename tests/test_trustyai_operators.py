@@ -29,12 +29,14 @@ OPERATOR_DEPLOYMENTS = [
     pytest.param(
         MODULE_OPERATOR_DEPLOYMENT,
         id="module-operator",
-        marks=[pytest.mark.module, release(min=MODULE_OPERATOR_MIN_RELEASE)],
+        # `upgrade`: an upgrade replaces this Deployment's image and has to leave it
+        # healthy, so the same three rows run again after one - see tests/upgrade/.
+        marks=[pytest.mark.module, pytest.mark.upgrade, release(min=MODULE_OPERATOR_MIN_RELEASE)],
     ),
     pytest.param(
         "trustyai-service-operator-controller-manager",
         id="workload-operator",
-        marks=pytest.mark.workload,
+        marks=[pytest.mark.workload, pytest.mark.upgrade],
     ),
 ]
 

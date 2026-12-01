@@ -32,6 +32,8 @@ def test_defaults_match_the_harness_this_replaces():
     assert settings.trustyai_service_img == "quay.io/trustyai/trustyai-service:latest"
     assert settings.report_file == "reports/report.html"
     assert settings.adapters_report_file == "reports/adapters.html"
+    assert settings.upgrade_report_file == "reports/upgrade.html"
+    assert settings.upgrade_snapshot_file == "reports/upgrade-before.json"
 
 
 def test_image_references_are_derived_from_prefix_and_tag():
@@ -79,6 +81,10 @@ def test_export_publishes_the_resolved_values(monkeypatch):
     assert os.environ["KEEP_RESOURCES"] == ""
     assert os.environ["IMAGES_ENV_FILE"].endswith("reports/images.env")
     assert os.path.isabs(os.environ["IMAGES_ENV_FILE"])
+    # The upgrade checks read the snapshot from the path the harness wrote it to, so it
+    # has to mean the same thing from any directory.
+    assert os.environ["UPGRADE_SNAPSHOT"].endswith("reports/upgrade-before.json")
+    assert os.path.isabs(os.environ["UPGRADE_SNAPSHOT"])
 
 
 def test_export_publishes_switches_as_one(monkeypatch):

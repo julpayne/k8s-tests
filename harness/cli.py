@@ -21,6 +21,7 @@ from harness import openshell as openshell_ops
 from harness import resources
 from harness import summary as summary_ops
 from harness import tests as test_ops
+from harness import upgrade as upgrade_ops
 from harness.config import KEEP_RESOURCES_VAR, ROOT_VAR, SETTINGS, Setting, Settings, repository_root
 from harness.shell import HarnessError, info, run
 
@@ -30,6 +31,9 @@ EPILOG = """\
 Settings are read from the environment too; --help shows the variable for each.
 The harness stops at the operators: `up` leaves the stack running and `test` creates
 the operands it checks. Relative paths resolve from the directory the command runs in.
+An upgrade run is `up` from the previous checkout, `test --section upgrade-seed`, and then
+`test --upgrade --operator-repo <new checkout>`, which replaces the operators in place
+and runs the checks marked upgrade.
 """
 
 # The settings whose value is a filesystem path, and how each one completes.
@@ -106,11 +110,13 @@ def _adapter_params() -> list[click.Option]:
     ]
 
 
-def section_for(section: str | None, adapter: dict[str, bool]) -> str:
+def section_for(section: str | None, adapter: dict[str, bool], *, upgrade: bool = False) -> str:
     """The section a `test` run asked for, from `--section` or an `--adapter-<name>` flag.
 
     One adapter per run: two of them would need a marker expression and a report the two
-    sections do not share, which is what `--section adapters` is for.
+    sections do not share, which is what `--section adapters` is for. `--upgrade` moves the
+    default to the upgrade section, because a run that replaces the operator is comparing
+    against what the previous one left, not checking a fresh install.
     """
     chosen = [
         (f"--adapter-{name}", chosen_section)
@@ -122,7 +128,9 @@ def section_for(section: str | None, adapter: dict[str, bool]) -> str:
         raise click.UsageError(f"{flags} name more than one adapter; run one at a time, or use --section adapters")
     if chosen and section:
         raise click.UsageError("--adapter-<name> already picks the section; drop --section")
-    return chosen[0][1] if chosen else (section or "standard")
+    if chosen:
+        return chosen[0][1]
+    return section or ("upgrade" if upgrade else "standard")
 
 
 class SettingsCommand(click.Command):
@@ -168,7 +176,9 @@ def cli(ctx: click.Context, verbose: int, **params: object) -> None:
     """Kind harness and Kubernetes-level checks for the TrustyAI components.
 
     `up` creates a Kind cluster, builds the operator images from a checkout, loads them,
-    deploys the stack and waits for it. `test` creates the operands and checks them.
+    deploys the stack and waits for it. `test` creates the operands and checks them, and
+    `upgrade` puts another checkout on the stack `up` deployed, so the checks marked
+    upgrade can prove what the previous operator created survived.
     """
     logging.basicConfig(level=logging.DEBUG if verbose else logging.INFO, format="==> %(message)s", stream=sys.stderr)
     settings = Settings.from_params(params)
@@ -320,12 +330,32 @@ def openshell_uninstall(settings: Settings) -> None:
     openshell_ops.uninstall_openshell(settings)
 
 
+@cli.command()
+@click.pass_obj
+def upgrade(settings: Settings) -> None:
+    """Upgrade the running stack to another checkout, in place, and keep what it created.
+
+    The previous checkout is deployed by `up` and its operands are left behind by
+    `k8s-tests test --section upgrade-seed`; this command reads what is on the cluster,
+    records it in the upgrade snapshot, builds OPERATOR_REPO under a tag derived from
+    its commit, loads it, and applies it over the running stack. Nothing is deleted:
+    the checks that follow are about what the previous operator created.
+
+    `k8s-tests test --upgrade --operator-repo <checkout>` is this command and the
+    checks after it in one step.
+    """
+    planned = upgrade_ops.upgrade(settings)
+    for name, image in upgrade_ops.target_images(planned).items():
+        info(f"{name} runs {image}")
+    info("run the upgrade checks against what the previous operator created: k8s-tests test --section upgrade")
+
+
 @cli.command(params=_adapter_params())
 @click.option(
     "--section",
     type=click.Choice(test_ops.SECTIONS),
     default=None,
-    help="which section of the checks to run (default: standard)",
+    help="which section of the checks to run (default: standard, or upgrade on an upgrade run)",
 )
 @click.option("-m", "--marker", metavar="EXPRESSION", help="a pytest marker expression, used instead of the section's")
 @click.option(
@@ -336,6 +366,15 @@ def openshell_uninstall(settings: Settings) -> None:
 )
 @click.option("--report", metavar="PATH", help="HTML report to write; defaults per section")
 @click.option("--chaos", is_flag=True, help="run only the opt-in operator pod deletion checks")
+@click.option(
+    "--upgrade",
+    "upgrade_run",
+    is_flag=True,
+    help=(
+        "upgrade the running stack to OPERATOR_REPO first, then run the checks marked upgrade; "
+        "--release gates them the way it gates any other run"
+    ),
+)
 @click.option(
     "--keep-resources/--no-keep-resources",
     default=False,
@@ -352,6 +391,7 @@ def test(
     report: str | None,
     keep_resources: bool,
     chaos: bool,
+    upgrade_run: bool,
     **adapter: bool,
 ) -> None:
     """Run the checks, and write an HTML report.
@@ -360,11 +400,20 @@ def test(
     only those, into their own report, because each one submits a real benchmark. An
     adapter with a section of its own has a flag too: `--adapter-mteb` is the short
     spelling of `--section adapters-mteb`.
+
+    `--upgrade` is the second half of an upgrade run: it puts OPERATOR_REPO on the
+    running cluster - over the previous checkout's operands, which
+    `--section upgrade-seed` left there - and then runs the upgrade section, so the
+    checks are about what the previous operator created rather than about new operands.
     """
+    if chaos and upgrade_run:
+        raise HarnessError("--chaos deletes operator pods and --upgrade replaces the operator: run them separately")
+    if upgrade_run:
+        settings = upgrade_ops.upgrade(settings)
     sys.exit(
         test_ops.run_tests(
             settings,
-            section=section_for(section, adapter),
+            section=section_for(section, adapter, upgrade=upgrade_run),
             marker=marker,
             select=select,
             report=report,

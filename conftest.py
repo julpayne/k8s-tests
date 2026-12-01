@@ -25,6 +25,7 @@ from utilities.release import RELEASE_MARKER, RELEASE_OPTION, RELEASE_VAR, decla
 from utilities.release import applies as release_applies
 from utilities.release import describe as describe_release
 from utilities.release import parse as parse_release
+from utilities.upgrade import Snapshot, load_snapshot
 
 LOGGER = logging.getLogger(__name__)
 
@@ -196,6 +197,15 @@ def report_target(clients: tuple[client.CoreV1Api, client.AppsV1Api], kube_conte
             "release: not declared; set OPERATOR_RELEASE (or %s) to gate the checks by release",
             RELEASE_OPTION,
         )
+    upgraded = load_snapshot()
+    if upgraded is not None:
+        LOGGER.info(
+            "upgrade: %s -> %s; %d resource(s) and %d workload(s) the previous operator created are being compared",
+            upgraded.operator_images() or "no recorded operator",
+            upgraded.tag or "an unrecorded tag",
+            len(upgraded.resources),
+            len(upgraded.workloads),
+        )
     if keep_resources():
         LOGGER.warning(
             "KEEP_RESOURCES is set: teardown will leave the EvalHub instance, its tenant namespace, the "
@@ -238,6 +248,10 @@ SCOPE_MARKERS = (
     "module",
     "service",
     "workload",
+    # Last, so a check that carries its component's marker as well as `upgrade` is grouped
+    # with its component: only the survival checks that belong to no single component are
+    # left to this scope.
+    "upgrade",
 )
 SCOPE_TITLES = {
     "adapters": "EvalHub adapters",
@@ -251,6 +265,7 @@ SCOPE_TITLES = {
     "module": "Module operator",
     "service": "TrustyAI service",
     "workload": "Workload operator",
+    "upgrade": "Upgrade survival",
 }
 SCOPE_UNMARKED = "other"
 
@@ -363,6 +378,9 @@ def pytest_html_results_summary(
     blocks = [describe(scope) for scope in (*SCOPE_MARKERS, SCOPE_UNMARKED) if counts.get(scope)]
     if blocks:
         prefix.append(f'<p class="col-scope-summary">Grouped by scope: {"; ".join(blocks)}</p>')
+    upgraded = load_snapshot()
+    if upgraded is not None:
+        prefix.append(_upgrade_summary(upgraded))
     if keep_resources():
         prefix.append(
             '<p class="col-keep-resources">KEEP_RESOURCES is set: the namespaces, the LLM emulator and the job '
@@ -370,3 +388,14 @@ def pytest_html_results_summary(
             "ones. A re-run finds them again - the instance keeps reconciling every tenant-labelled namespace, "
             "so delete them first if you want a clean run.</p>"
         )
+
+
+def _upgrade_summary(upgraded: Snapshot) -> str:
+    """What this run upgraded, above the results table."""
+    was = ", ".join(f"{name}: {image}" for name, image in sorted(upgraded.operator_images().items())) or "no operator"
+    return (
+        '<p class="col-upgrade">Upgrade run: the operators ran '
+        f"<code>{was}</code> and were upgraded to <code>{upgraded.tag or 'an unrecorded tag'}</code>. "
+        f"{len(upgraded.resources)} resource(s) and {len(upgraded.workloads)} workload(s) the previous operator "
+        "created are what the survival checks compared against.</p>"
+    )
