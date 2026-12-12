@@ -1,0 +1,205 @@
+"""What the LMES offboarding takes away, checked on the release that takes it away.
+
+RHOAI 3.7 replaces the legacy `LMEvalJob` with EvalHub's native lm-evaluation-harness
+adapter and removes the domain that served it: the `LMEvalJob` CRD, the component's
+Kustomize tree and the cluster-scoped RBAC it contributed, the `lmeval-tasks` ConfigMap,
+and the driver image. 3.6 and earlier still serve all of it, so every row here is gated
+by release rather than by what the cluster happens to have: on 3.7 a CRD that is still
+installed is a failure, not a reason to skip.
+
+The `lmes` service token is the edge worth naming. The module resource keeps accepting
+`spec.enabledServices.lmes`, because an operand rollout that still passes the previous
+service list has to start instead of failing argument parsing, but the token no longer
+names a controller, so the module operator stops passing it to `--enable-services`. The
+two halves of that are checked as a pair: the CR still carries `lmes: true`, and the
+rendered argument does not name `LMES`. A 3.6 run checks the reverse, because there the
+token is a real controller and the CRD it serves is still installed.
+
+Three checks here discriminate by themselves - the CRD, the API answer for a resource
+that is no longer served, and the rendered service list - and all three fail against a
+3.6 cluster declared as 3.7. The RBAC and ConfigMap checks are layout guards with a
+narrower reach: the Kind harness renders the operator Deployment from the module
+template and never installs the LMES component's own Kustomize tree, so they hold on the
+legacy layout too. They earn their place on a cluster where the component manifests do
+install them - an OLM-managed one - and they cost a single API read each.
+"""
+
+from __future__ import annotations
+
+import logging
+from typing import Any
+
+import pytest
+from kubernetes import client
+from kubernetes.client.exceptions import ApiException
+
+from utilities import lmeval
+from utilities.kube import read_deployment
+from utilities.release import release
+from utilities.trustyai import WORKLOAD_OPERATOR_DEPLOYMENT, crd_exists
+
+LOGGER = logging.getLogger(__name__)
+
+pytestmark = [pytest.mark.lmeval, pytest.mark.usefixtures("trustyai_module")]
+
+# The release that stops serving LMEvalJob, and the last one that serves it.
+OFFBOARDED_RELEASE = "3.7"
+LEGACY_MAX_RELEASE = "3.6"
+
+# Cluster-scoped RBAC the removed component and the Kueue job manager contributed, from
+# config/components/{lmes,job-mgr}/rbac. Names rather than labels: these were rendered
+# by Kustomize with fixed names, and a leftover role under any of them grants a resource
+# no controller reads.
+RETIRED_CLUSTER_ROLES = ("lmes-manager-role", "lmeval-user-role", "job-mgr-manager-role")
+RETIRED_CLUSTER_ROLE_BINDINGS = (
+    "lmes-manager-rolebinding",
+    "default-lmeval-user-rolebinding",
+    "job-mgr-manager-rolebinding",
+)
+# The tasks ConfigMap the LMES component shipped; it was the benchmark list the removed
+# controller mounted into an evaluation Pod.
+RETIRED_CONFIG_MAP = "lmeval-tasks"
+
+SERVICE_ARGUMENT = "--enable-services"
+
+
+def _is_not_found(call, *args: Any, **kwargs: Any) -> bool:
+    """Whether the API server answered 404, rather than the call succeeding or failing otherwise."""
+    try:
+        call(*args, **kwargs)
+    except ApiException as exc:
+        if exc.status == 404:
+            return True
+        raise AssertionError(f"expected 404, got {exc.status}: {exc.reason}") from exc
+    return False
+
+
+@release(min=OFFBOARDED_RELEASE)
+def test_lmevaljob_crd_is_not_installed(api_client: client.ApiClient) -> None:
+    """The CRD is gone: nothing serves `trustyai.opendatahub.io/v1alpha1 LMEvalJob`."""
+    assert not crd_exists(api_client, lmeval.CRD_NAME), (
+        f"{lmeval.CRD_NAME} is still installed on a release that offboards it; the CRD, its controller "
+        "and its component manifests are removed together, so a surviving CRD means a partial upgrade"
+    )
+
+
+@release(min=OFFBOARDED_RELEASE)
+def test_lmevaljob_resource_is_unknown_to_the_api(
+    custom_api: client.CustomObjectsApi,
+    workload_namespaces,
+    request: pytest.FixtureRequest,
+) -> None:
+    """Creating one is a 404 unknown-kind, not a validation error or a permission denial.
+
+    The distinction matters for the upgrade story: a 404 says the API server has no such
+    resource and any manifest still carrying one fails at `kubectl apply` with the same
+    answer, while a 403 or a 422 would mean the resource is still served and something
+    else rejected the object.
+    """
+    namespace = workload_namespaces(request, prefix="trustyai-lmeval-retired")
+    body = lmeval.job_manifest(namespace=namespace, name="retired")
+    assert _is_not_found(
+        custom_api.create_namespaced_custom_object,
+        group=lmeval.API_GROUP,
+        version=lmeval.API_VERSION,
+        namespace=namespace,
+        plural=lmeval.PLURAL,
+        body=body,
+    ), f"{lmeval.API_REFERENCE} {lmeval.KIND} is still served on {OFFBOARDED_RELEASE}"
+
+
+@release(min=OFFBOARDED_RELEASE)
+def test_lmes_component_rbac_is_not_installed(api_client: client.ApiClient) -> None:
+    """The component's cluster-scoped RBAC is gone, the Kueue job manager's with it."""
+    rbac = client.RbacAuthorizationV1Api(api_client)
+
+    leftovers = [name for name in RETIRED_CLUSTER_ROLES if not _is_not_found(rbac.read_cluster_role, name=name)]
+    assert not leftovers, f"ClusterRoles still installed on {OFFBOARDED_RELEASE}: {', '.join(leftovers)}"
+
+    leftovers = [
+        name for name in RETIRED_CLUSTER_ROLE_BINDINGS if not _is_not_found(rbac.read_cluster_role_binding, name=name)
+    ]
+    assert not leftovers, f"ClusterRoleBindings still installed on {OFFBOARDED_RELEASE}: {', '.join(leftovers)}"
+
+
+@release(min=OFFBOARDED_RELEASE)
+def test_lmes_task_config_map_is_not_deployed(core_client: client.CoreV1Api) -> None:
+    """No namespace carries the benchmark list the removed controller mounted."""
+    config_maps = core_client.list_config_map_for_all_namespaces(field_selector=f"metadata.name={RETIRED_CONFIG_MAP}")
+    found = [f"{item.metadata.namespace}/{item.metadata.name}" for item in config_maps.items]
+    assert not found, f"{RETIRED_CONFIG_MAP} is still deployed on {OFFBOARDED_RELEASE}: {', '.join(found)}"
+
+
+def _enabled_services(deployment: client.V1Deployment) -> list[str]:
+    """The services the workload operator was told to enable, from its arguments."""
+    arguments = [
+        argument for container in deployment.spec.template.spec.containers for argument in container.args or []
+    ]
+    for index, argument in enumerate(arguments):
+        if argument.startswith(f"{SERVICE_ARGUMENT}="):
+            value = argument.split("=", 1)[1]
+            break
+        if argument == SERVICE_ARGUMENT and index + 1 < len(arguments):
+            value = arguments[index + 1]
+            break
+    else:
+        raise AssertionError(f"the operator Deployment carries no {SERVICE_ARGUMENT} argument: {arguments}")
+    return [service for service in value.split(",") if service]
+
+
+def _module_services(trustyai_module: dict[str, Any] | None) -> dict[str, bool]:
+    if trustyai_module is None:
+        pytest.skip("the cluster has no TrustyAI module resource, so no service list was rendered")
+    return (trustyai_module.get("spec") or {}).get("enabledServices") or {}
+
+
+@release(min=OFFBOARDED_RELEASE)
+def test_lmes_token_is_accepted_but_not_enabled(
+    apps_client: client.AppsV1Api,
+    namespace: str,
+    trustyai_module: dict[str, Any] | None,
+) -> None:
+    """`lmes: true` on the module still starts the operator, and names no controller.
+
+    The token has to stay accepted for one release so an operand rollout that still
+    passes the previous service list starts instead of failing argument parsing. What it
+    must not do is reach `--enable-services`, where it would name a controller that no
+    longer exists.
+    """
+    services = _module_services(trustyai_module)
+    if not services.get("lmes"):
+        pytest.skip("the module resource does not enable the lmes service, so there is no token to drop")
+
+    deployment = read_deployment(apps_client, name=WORKLOAD_OPERATOR_DEPLOYMENT, namespace=namespace)
+    enabled = _enabled_services(deployment)
+    LOGGER.info("module enables %s; operator was told %s", services, enabled)
+
+    assert enabled, "the operator was told to enable no service at all"
+    assert "LMES" not in enabled, (
+        f"the workload operator is still told {SERVICE_ARGUMENT}={','.join(enabled)} on {OFFBOARDED_RELEASE}; "
+        "the service has no controller left, so the token must be dropped when the arguments are rendered"
+    )
+
+
+@release(min="3.6", max=LEGACY_MAX_RELEASE)
+def test_lmes_token_names_a_controller(
+    apps_client: client.AppsV1Api,
+    namespace: str,
+    trustyai_module: dict[str, Any] | None,
+    api_client: client.ApiClient,
+) -> None:
+    """On the last release that serves LMEvalJob the token is a controller, and the CRD proves it."""
+    services = _module_services(trustyai_module)
+    if not services.get("lmes"):
+        pytest.skip("the module resource does not enable the lmes service")
+
+    deployment = read_deployment(apps_client, name=WORKLOAD_OPERATOR_DEPLOYMENT, namespace=namespace)
+    enabled = _enabled_services(deployment)
+    LOGGER.info("module enables %s; operator was told %s", services, enabled)
+
+    assert "LMES" in enabled, (
+        f"{LEGACY_MAX_RELEASE} serves LMEvalJob, so its controller is enabled; the operator was told {enabled}"
+    )
+    assert crd_exists(api_client, lmeval.CRD_NAME), (
+        f"{lmeval.CRD_NAME} is not installed on {LEGACY_MAX_RELEASE}, which still serves the resource"
+    )
