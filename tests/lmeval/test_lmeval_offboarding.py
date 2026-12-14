@@ -27,6 +27,7 @@ install them - an OLM-managed one - and they cost a single API read each.
 from __future__ import annotations
 
 import logging
+from collections.abc import Iterator
 from typing import Any
 
 import pytest
@@ -35,8 +36,20 @@ from kubernetes.client.exceptions import ApiException
 
 from utilities import lmeval
 from utilities.kube import read_deployment
+from utilities.nemo import NEMO_NAME, create_nemo
 from utilities.release import release
-from utilities.trustyai import WORKLOAD_OPERATOR_DEPLOYMENT, crd_exists
+from utilities.trustyai import (
+    WORKLOAD_OPERATOR_DEPLOYMENT,
+    crd_exists,
+    describe_module_conditions,
+    module_api_version,
+    module_conditions,
+    patch_module,
+    poke_module,
+    read_module,
+    wait_for_module_condition,
+    wait_for_module_reconciled,
+)
 
 LOGGER = logging.getLogger(__name__)
 
@@ -202,4 +215,109 @@ def test_lmes_token_names_a_controller(
     )
     assert crd_exists(api_client, lmeval.CRD_NAME), (
         f"{lmeval.CRD_NAME} is not installed on {LEGACY_MAX_RELEASE}, which still serves the resource"
+    )
+
+
+# The service selection every LMES-only check converges the module on, and the annotation
+# it uses to force a reconcile. An lmes-only spec is the rollout edge the offboarding
+# leaves behind: the token is accepted and inert, so the resolved service set must still
+# be the defaults - for the rendered arguments *and* for the operand health checks.
+LMES_ONLY_SERVICES = {"tas": False, "lmes": True, "evalHub": False, "nemoGuardrails": False}
+MODULE_POKE_ANNOTATION = "trustyai.opendatahub.io/offboarding-probe"
+
+
+@pytest.fixture
+def lmes_only_module(
+    api_client: client.ApiClient,
+    dynamic_client: Any,
+    trustyai_module: dict[str, Any] | None,
+) -> Iterator[dict[str, Any]]:
+    """Run one check with the module selecting only the retired lmes token, then restore the spec.
+
+    The module fixture adopts a resource it did not create without rewriting it, so this
+    converges the spec for the duration of one check and restores exactly the selection it
+    found in teardown. The wait before the check runs is the reconcile the patch triggers:
+    the rendered arguments are only trustworthy once observedGeneration has caught up.
+    """
+    if trustyai_module is None:
+        pytest.skip("no TrustyAI module resource; the lmes-only selection needs the module operator")
+    api_version = module_api_version(api_client)
+    original = read_module(dynamic_client, api_version)
+    original_services = (original.get("spec") or {}).get("enabledServices") or {}
+    if original_services == LMES_ONLY_SERVICES:
+        yield original
+        return
+
+    module_name = (trustyai_module.get("metadata") or {}).get("name")
+    LOGGER.info("converging %s on an lmes-only selection for one check", module_name)
+    patch_module(dynamic_client, api_version, {"spec": {"enabledServices": LMES_ONLY_SERVICES}})
+    try:
+        yield wait_for_module_reconciled(dynamic_client, api_version)
+    finally:
+        patch_module(dynamic_client, api_version, {"spec": {"enabledServices": original_services}})
+        patch_module(dynamic_client, api_version, {"metadata": {"annotations": {MODULE_POKE_ANNOTATION: None}}})
+        wait_for_module_reconciled(dynamic_client, api_version)
+
+
+@release(min=OFFBOARDED_RELEASE)
+def test_lmes_only_selection_renders_the_default_services(
+    apps_client: client.AppsV1Api,
+    namespace: str,
+    lmes_only_module: dict[str, Any],
+) -> None:
+    """An lmes-only selection still renders the default service list, not an empty one.
+
+    `lmes` names no controller any more, so the selection carries no enabled service.
+    The resolved set must therefore be the defaults - the operator is told
+    `--enable-services=TAS,EVALHUB,NEMO_GUARDRAILS`, never an empty list, and never `LMES`.
+    """
+    deployment = read_deployment(apps_client, name=WORKLOAD_OPERATOR_DEPLOYMENT, namespace=namespace)
+    enabled = _enabled_services(deployment)
+    LOGGER.info("module selects only lmes; operator was told %s", enabled)
+
+    assert set(enabled) == {"TAS", "EVALHUB", "NEMO_GUARDRAILS"}, (
+        f"an lmes-only selection must resolve to the default services on {OFFBOARDED_RELEASE}; "
+        f"the operator was told {SERVICE_ARGUMENT}={','.join(enabled)}"
+    )
+
+
+@release(min=OFFBOARDED_RELEASE)
+def test_lmes_only_selection_health_checks_the_default_service_operands(
+    api_client: client.ApiClient,
+    apps_client: client.AppsV1Api,
+    core_client: client.CoreV1Api,
+    dynamic_client: Any,
+    namespace: str,
+    workload_namespaces,
+    request: pytest.FixtureRequest,
+    lmes_only_module: dict[str, Any],
+) -> None:
+    """An lmes-only selection health-checks the operands it deploys, not just the operator.
+
+    The regression this catches: resolving the LMES token to nothing while skipping the
+    default set leaves the module reporting Ready from the operator Deployment alone, so
+    an operand the stack deployed is never health-checked. The check creates a
+    `NemoGuardrails` operand - a default service - and forces a module reconcile while
+    the operand is still rolling out, which is a state the health checker must surface:
+    `Ready=False` naming the instance. A module that skips operand checks reports
+    `Ready=True` instead, which is the failure.
+    """
+    api_version = module_api_version(api_client)
+    operand_namespace = workload_namespaces(request, prefix="trustyai-lmes-health")
+    create_nemo(core_client, dynamic_client, operand_namespace)
+    poke_module(dynamic_client, api_version, MODULE_POKE_ANNOTATION, operand_namespace)
+
+    module = wait_for_module_condition(
+        dynamic_client,
+        api_version,
+        condition_type="Ready",
+        status="False",
+    )
+    ready = module_conditions(module).get("Ready") or {}
+    message = ready.get("message") or ""
+    LOGGER.info("module Ready message while %s rolls out: %s", NEMO_NAME, message)
+
+    assert "NEMO_GUARDRAILS" in message and operand_namespace in message, (
+        f"the module reports Ready=False without naming the {NEMO_NAME} operand it deployed "
+        f"({operand_namespace}/{NEMO_NAME}); conditions: {describe_module_conditions(module)}"
     )
