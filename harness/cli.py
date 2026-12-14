@@ -60,6 +60,8 @@ def _setting_param(setting: Setting, *, hidden: bool = False) -> click.Option:
     kwargs: dict[str, object] = {"help": setting.help}
     if setting.kind in PATH_KINDS:
         kwargs["type"] = click.Path(**PATH_KINDS[setting.kind])
+    elif setting.kind == "choice":
+        kwargs["type"] = click.Choice(setting.choices)
     factory: type[click.Option] = click.Option
     if setting.kind == "flag":
         kwargs["is_flag"] = True
@@ -69,7 +71,7 @@ def _setting_param(setting: Setting, *, hidden: bool = False) -> click.Option:
     else:
         kwargs.update(envvar=setting.envvar, show_envvar=True)
         if setting.kind == "choice":
-            kwargs.update(type=click.Choice(setting.choices), default=None)
+            kwargs.update(default=None)
         elif setting.kind == "flag":
             kwargs.update(default=False)
         else:

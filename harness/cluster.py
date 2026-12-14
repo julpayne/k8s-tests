@@ -143,9 +143,14 @@ def wait_for_api(settings: Settings) -> None:
     raise HarnessError(f"the API server for {settings.kube_context} did not become reachable within {settings.timeout}")
 
 
+def _kube_system_pods(settings: Settings) -> str:
+    """The names of the pods in kube-system, or an empty string when the API cannot be read."""
+    return kube(settings, "-n", "kube-system", "get", "pods", "-o", "name", check=False, capture=True)
+
+
 def policy_enforced(settings: Settings) -> bool:
     """Whether a policy-enforcing CNI (Calico or Cilium) runs in this cluster."""
-    pods = kube(settings, "-n", "kube-system", "get", "pods", "-o", "name", check=False, capture=True)
+    pods = _kube_system_pods(settings)
     return any(marker in pods for marker in POLICY_CNI_MARKERS)
 
 
@@ -166,14 +171,30 @@ def ensure_calico(settings: Settings, created: bool) -> None:
 
     A Kind cluster created with kindnet cannot take over the pod network afterwards,
     so an existing kindnet cluster with CNI=calico requested is stopped with the way
-    out instead of being quietly left non-enforcing or left to run two CNIs.
+    out instead of being quietly left non-enforcing or left to run two CNIs. An
+    existing cluster already running a non-Calico policy CNI (Cilium) is stopped the
+    same way: a calico-node rollout beside it would still leave Cilium as the network
+    CNI, so its readiness cannot be reported as Calico taking over. A cluster with no
+    CNI at all - a Calico bootstrap interrupted before the manifest was applied -
+    resumes the bootstrap instead of being refused.
     """
-    if not created and not policy_enforced(settings):
-        raise HarnessError(
-            f"CNI=calico was requested but Kind cluster {settings.kind_cluster} already exists and was "
-            "created without it; a Kind cluster cannot switch CNI after creation. "
-            "Run 'k8s-tests down' and create it again with CNI=calico."
-        )
+    if not created:
+        pods = _kube_system_pods(settings)
+        other = [marker for marker in POLICY_CNI_MARKERS if marker != "calico-node" and marker in pods]
+        if other:
+            raise HarnessError(
+                f"CNI=calico was requested but Kind cluster {settings.kind_cluster} already exists with "
+                f"a non-Calico policy CNI ({', '.join(other)}); a Kind cluster cannot switch CNI after creation. "
+                "Run 'k8s-tests down' and create it again with CNI=calico."
+            )
+        if "calico-node" not in pods and "kindnet" in pods:
+            raise HarnessError(
+                f"CNI=calico was requested but Kind cluster {settings.kind_cluster} already exists and was "
+                "created without it; a Kind cluster cannot switch CNI after creation. "
+                "Run 'k8s-tests down' and create it again with CNI=calico."
+            )
+        # No CNI at all: a Calico bootstrap interrupted before the manifest was
+        # applied. Applying it now is what the fresh-create path does next.
     info(f"applying the pinned Calico manifest ({CALICO_MANIFEST})")
     kube(settings, "apply", "-f", CALICO_MANIFEST)
     info("waiting for the Calico node rollout")

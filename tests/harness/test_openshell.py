@@ -90,7 +90,7 @@ def test_a_dry_run_prints_every_command_and_touches_nothing(monkeypatch, capsys)
     assert "create namespace openshell --dry-run=client -o yaml" in out
     assert "apply -f -" in out
     assert (
-        "helm upgrade --install openshell oci://quay.io/ai-openshell/charts/openshell "
+        "helm --kube-context kind-trustyai upgrade --install openshell oci://quay.io/ai-openshell/charts/openshell "
         "--version 0.1.12 --namespace openshell --wait --timeout 300s" in out
     )
     assert "server.drivers.kubernetes.workspaceMode=shared" in out
@@ -234,6 +234,30 @@ def test_calico_cannot_be_switched_in_an_existing_kindnet_cluster(monkeypatch):
         cluster.ensure_calico(Settings(cni="calico"), created=False)
 
 
+def test_calico_resumes_an_interrupted_bootstrap(monkeypatch):
+    calls: list[tuple[object, ...]] = []
+    monkeypatch.setattr(cluster, "kube", lambda settings, *args, **kwargs: calls.append(args) or "")
+    cluster.ensure_calico(Settings(cni="calico"), created=False)
+    apply = next(call for call in calls if "apply" in call)
+    assert CALICO_MANIFEST in apply
+
+
+def test_calico_still_applies_on_an_existing_calico_cluster(monkeypatch):
+    calls: list[tuple[object, ...]] = []
+    monkeypatch.setattr(
+        cluster, "kube", lambda settings, *args, **kwargs: calls.append(args) or "pod/calico-node-abcde\n"
+    )
+    cluster.ensure_calico(Settings(cni="calico"), created=False)
+    apply = next(call for call in calls if "apply" in call)
+    assert CALICO_MANIFEST in apply
+
+
+def test_calico_is_refused_on_an_existing_cilium_cluster(monkeypatch):
+    monkeypatch.setattr(cluster, "kube", lambda settings, *args, **kwargs: "pod/cilium-agent-abcde\n")
+    with pytest.raises(HarnessError, match="cannot switch CNI"):
+        cluster.ensure_calico(Settings(cni="calico"), created=False)
+
+
 def test_calico_is_applied_with_a_rollout_wait_on_a_fresh_cluster(monkeypatch):
     calls: list[tuple[object, ...]] = []
     monkeypatch.setattr(cluster, "kube", lambda settings, *args, **kwargs: calls.append(args) or "")
@@ -255,8 +279,12 @@ def test_uninstall_removes_only_the_helm_release(monkeypatch, capsys):
     monkeypatch.setattr(openshell, "require_tool", lambda name, hint="": name)
     openshell.uninstall_openshell(Settings())
     flat = [" ".join(call) for call in calls]
-    assert any(line.startswith("helm status openshell --namespace openshell") for line in flat)
-    assert any(line.startswith("helm uninstall openshell --namespace openshell") for line in flat)
+    assert any(
+        line.startswith("helm --kube-context kind-trustyai status openshell --namespace openshell") for line in flat
+    )
+    assert any(
+        line.startswith("helm --kube-context kind-trustyai uninstall openshell --namespace openshell") for line in flat
+    )
     assert not any("delete" in line for line in flat)
     err = capsys.readouterr().err
     assert "left in place" in err
@@ -265,13 +293,48 @@ def test_uninstall_removes_only_the_helm_release(monkeypatch, capsys):
 def test_uninstall_when_the_release_is_absent_installs_nothing(monkeypatch, capsys):
     def fake_run(command, **kwargs):
         argv = [str(part) for part in command]
-        return subprocess.CompletedProcess(argv, 1 if "status" in argv else 0, "", "not found")
+        return subprocess.CompletedProcess(
+            argv, 1 if "status" in argv else 0, "", 'Error: "openshell" release: not found'
+        )
 
     monkeypatch.setattr(openshell, "run", fake_run)
     monkeypatch.setattr(openshell, "require_tool", lambda name, hint="": name)
     openshell.uninstall_openshell(Settings())
     out = capsys.readouterr().out
     assert "is not installed" in out
+
+
+def test_uninstall_propagates_a_helm_status_failure_that_is_not_absence(monkeypatch):
+    def fake_run(command, **kwargs):
+        argv = [str(part) for part in command]
+        if "status" in argv:
+            return subprocess.CompletedProcess(argv, 1, "", "Error: connection refused")
+        raise AssertionError("helm uninstall must not run when the status check failed")
+
+    monkeypatch.setattr(openshell, "run", fake_run)
+    monkeypatch.setattr(openshell, "require_tool", lambda name, hint="": name)
+    with pytest.raises(HarnessError, match="helm status failed for release openshell.*connection refused"):
+        openshell.uninstall_openshell(Settings())
+
+
+def test_status_runs_helm_against_the_harness_context(monkeypatch):
+    calls: list[list[str]] = []
+
+    def fake_kube(settings, *args, **kwargs):
+        argv = " ".join(str(argument) for argument in args)
+        return "" if "jsonpath" in argv else "table"
+
+    def fake_run(command, **kwargs):
+        argv = [str(part) for part in command]
+        calls.append(argv)
+        return subprocess.CompletedProcess(argv, 0, "NAME\nopenshell", "")
+
+    monkeypatch.setattr(openshell, "kube", fake_kube)
+    monkeypatch.setattr(openshell.shutil, "which", lambda name: "helm")
+    monkeypatch.setattr(openshell, "run", fake_run)
+    openshell.openshell_status(Settings())
+    listing = next(call for call in calls if "list" in call)
+    assert listing[:3] == ["helm", "--kube-context", "kind-trustyai"]
 
 
 def test_status_prints_the_controller_the_gateway_and_the_image(monkeypatch, capsys):

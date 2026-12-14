@@ -252,8 +252,13 @@ def wait_for_gateway(settings: Settings) -> str:
     return version
 
 
+def _helm_argv(settings: Settings, helm: str, *args: object) -> list[str]:
+    """The helm command for this run's cluster: Helm does not read the harness's KUBE_CONTEXT."""
+    return [helm, "--kube-context", settings.kube_context, *[str(argument) for argument in args]]
+
+
 def _helm_command(settings: Settings, dry_run: bool, helm: str, *args: object) -> None:
-    command = [helm, *[str(argument) for argument in args]]
+    command = _helm_argv(settings, helm, *args)
     if dry_run:
         print(_command_text(command))
         return
@@ -413,9 +418,20 @@ def openshell_status(settings: Settings) -> None:
     if helm is None:
         info("helm is not installed; skipping the chart and app version (install helm 3 with OCI support)")
         return
-    listing = run([helm, "list", "--namespace", namespace], capture=True, check=False)
+    listing = run(_helm_argv(settings, helm, "list", "--namespace", namespace), capture=True, check=False)
     if listing.returncode == 0 and listing.stdout.strip():
         print(listing.stdout.strip())
+
+
+def _release_not_found(result: subprocess.CompletedProcess[str]) -> bool:
+    """Whether `helm status` confirmed the release does not exist.
+
+    Helm reports a missing release as `release: not found`; any other failure - an
+    unreachable cluster, rejected credentials, a broken context - says nothing about
+    whether the release exists.
+    """
+    combined = f"{result.stdout or ''}\n{result.stderr or ''}"
+    return re.search(r"release[^\n]*not found", combined, re.IGNORECASE) is not None
 
 
 def uninstall_openshell(settings: Settings) -> None:
@@ -427,14 +443,15 @@ def uninstall_openshell(settings: Settings) -> None:
     helm = require_tool("helm", "install helm 3 with OCI registry support to remove the OpenShell release")
     namespace = settings.openshell_namespace
     status = run(
-        [helm, "status", settings.openshell_release, "--namespace", namespace],
+        _helm_argv(settings, helm, "status", settings.openshell_release, "--namespace", namespace),
         capture=True,
         check=False,
     )
     if status.returncode == 0:
         info(f"uninstalling the OpenShell release {settings.openshell_release} from namespace {namespace}")
         run(
-            [
+            _helm_argv(
+                settings,
                 helm,
                 "uninstall",
                 settings.openshell_release,
@@ -443,10 +460,16 @@ def uninstall_openshell(settings: Settings) -> None:
                 "--wait",
                 "--timeout",
                 settings.timeout,
-            ]
+            )
         )
-    else:
+    elif _release_not_found(status):
         info(f"OpenShell release {settings.openshell_release} is not installed in namespace {namespace}")
+    else:
+        detail = (status.stderr or status.stdout or "").strip()
+        raise HarnessError(
+            f"helm status failed for release {settings.openshell_release} in namespace {namespace} "
+            f"(exit status {status.returncode})" + (f": {detail}" if detail else "")
+        )
     warn(f"namespace {namespace} and its PVCs are left in place; delete the namespace to remove them")
     warn(
         "the Agent Sandbox controller and CRDs are cluster-scoped and left in place; "
