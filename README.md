@@ -46,6 +46,9 @@ it. Every knob is a flag and an environment variable of the same name, so
 - a `trustyai-service-operator` checkout, passed as `--operator-repo`/`OPERATOR_REPO`.
   The TLS secrets Kind cannot issue are generated in-process (`cryptography` is a
   dependency)
+- `helm` 3.x with OCI registry support — only for the OpenShell gateway commands
+  (`k8s-tests openshell`, `openshell-status`, `openshell-uninstall`) and `up --openshell`;
+  nothing else invokes Helm
 
 ### Quick start
 
@@ -328,6 +331,14 @@ Every one is a flag and an environment variable; `k8s-tests --help` lists them a
 | `REPORT_FILE` | `reports/report.html` | Report written by `k8s-tests test` (default and `--section all`) |
 | `ADAPTERS_REPORT_FILE` | `reports/adapters.html` | Report written by `--section adapters` |
 | `KEEP_RESOURCES` | *(empty)* | Leave everything the run created on the cluster: see [Keeping the resources](#keeping-the-resources) |
+| `OPENSHELL` | *(empty)* | Install the OpenShell gateway and the Agent Sandbox controller after the operators in `up` (`up --openshell`) |
+| `OPENSHELL_NAMESPACE` | `openshell` | Sandbox namespace the gateway is installed into (shared workspace mode, shared with nothing else) |
+| `OPENSHELL_RELEASE` | `openshell` | Helm release name for the gateway |
+| `OPENSHELL_CHART` | `oci://quay.io/ai-openshell/charts/openshell` | OCI chart the gateway installs from |
+| `OPENSHELL_CHART_VERSION` | `0.1.12` | Chart version; the gateway and the Go SDK are pinned to it |
+| `OPENSHELL_ALLOW_UNAUTHENTICATED` | `true` | Let a Kind cluster with no OIDC provider accept unauthenticated clients; set `false` to exercise the gateway's authentication |
+| `AGENT_SANDBOX_MANIFEST` | `…/agent-sandbox/releases/download/v1.0.14/sandbox.yaml` | Agent Sandbox controller and CRD manifest applied before the gateway; a pinned release, never `latest/download` |
+| `CNI` | `kindnet` | `kindnet` (NetworkPolicy is not enforced) or `calico` (a pinned manifest is applied to the new cluster; enforces it, for egress-denial checks) |
 
 The LLM emulator's `EMULATOR_IMG`, `EMULATOR_NAMESPACE` and `EMULATOR_TOKEN` are
 documented under [LLM emulator](#llm-emulator).
@@ -525,6 +536,75 @@ that declares the ports its probes target.
   access; the adapter checks also fetch their benchmark's dataset from the Hub.
   `k8s-tests up --evalhub-img <ref>` points the instances those tests create at another
   image, for example one built from `eval-hub`.
+
+### OpenShell gateway (optional)
+
+Kind is the development inner loop for the sandboxed agent evaluation work tracked by
+[RHAI-151961](https://redhat.atlassian.net/browse/RHAI-151961), not the evidence source:
+the epic's decision gates require a live demonstration on the target RHOAI 3.7
+OpenShift stack. Use Kind to iterate; use the target installation to qualify.
+
+```sh
+k8s-tests openshell            # apply the Agent Sandbox manifest, then install the gateway (idempotent)
+k8s-tests openshell --dry-run  # print every command; touches nothing, no cluster or Helm needed
+k8s-tests openshell-status     # the Agent Sandbox controller, the gateway, and their reported versions
+k8s-tests openshell-uninstall  # remove the Helm release only
+k8s-tests up --openshell       # install after the operators (same as OPENSHELL=1)
+```
+
+What it installs, in order: the Agent Sandbox controller and CRDs from a **pinned**
+release manifest (`AGENT_SANDBOX_MANIFEST`, `v1.0.14` — never `latest/download`), a
+`OPENSHELL_NAMESPACE` namespace, and the OpenShell gateway chart pinned to **`0.1.12`**
+(`OPENSHELL_CHART`, `oci://quay.io/ai-openshell/charts/openshell`, matching the Go SDK)
+with `server.drivers.kubernetes.workspaceMode=shared`, the release namespace as the
+sandbox namespace, `workload.kind=statefulset` and `fullnameOverride=<release>`. The
+gateway keeps its SQLite database on a PVC and each sandbox gets a workspace PVC, both on
+the default StorageClass (Kind's `standard` local-path provisioner is fine). Re-running
+`openshell` performs the upgrade and re-verifies: the gateway StatefulSet is rolled out,
+and `/healthz` and `/readyz` must answer 200 with the reported version v0.1.12. The
+health listener is not on the Service, so the check forwards to the StatefulSet's health
+port (`service.healthPort`). Gateway Ready does not prove a sandbox starts — exercise one
+sandbox before trusting sandbox results.
+
+Read this before recording anything from it:
+
+- **NetworkPolicy is not enforced by kindnet.** The default cluster accepts the
+  NetworkPolicies the gateway creates and ignores them, so egress-denial results from it
+  are meaningless. Use `CNI=calico` for any denial test: it creates the cluster with the
+  default CNI disabled and applies a pinned Calico manifest (v3.29.1), which enforces
+  them. A kindnet cluster cannot be switched after creation — `k8s-tests down` first.
+  `cluster` warns loudly when no policy-enforcing CNI (Calico or Cilium) is found; with
+  `CNI=calico`, verify enforcement with a curl probe pod before trusting it. With kindnet,
+  record functional results only, never isolation results.
+- **No SCC/PSA, SELinux/MCS, OVN, Audit, or namespace-UID allocation.** Kind cannot
+  reproduce an OpenShift denial and is more permissive by default.
+- **Supervisor egress cannot be mitigated on Kind** ([RHAI-151053](https://redhat.atlassian.net/browse/RHAI-151053)).
+  `AdminNetworkPolicy` and `EgressFirewall` are OpenShift/OVN-Kubernetes features; the
+  "namespace default-deny alone fails preflight" and "verified higher-priority cluster
+  control or corrected driver" acceptance criteria require the target cluster.
+- **Kernel requirements.** Sandbox startup fails when the node cannot install a nested
+  seccomp user-notification filter or use Landlock (which is why OpenShift 4.19+ is the
+  target). The gateway becoming Ready does not prove a sandbox will start on the
+  container host's kernel.
+- **Single node, node-local PVCs.** Scheduling, HA, eviction and multi-node egress
+  behaviour are not exercised.
+- **Authentication.** Installed unauthenticated by default because Kind has no OIDC
+  provider; flip `OPENSHELL_ALLOW_UNAUTHENTICATED=false` for auth tests.
+- **Uninstall retention.** `openshell-uninstall` removes the Helm release only; the
+  namespace, its PVCs and the cluster-scoped Agent Sandbox controller and CRDs remain
+  until `k8s-tests down` deletes the cluster.
+- **This is not RHOAI.** Kind results guide development; they are not release evidence.
+  What it can prove: install, upgrade idempotency and uninstall, gateway and controller
+  health, the sandbox create→execute→delete API path, a bounded JSON exchange, PVC
+  lifecycle mechanics, and NetworkPolicy egress denials and allows with `CNI=calico`.
+  What it cannot prove: OpenShift SCC/PSA denials, OVN-Kubernetes
+  `AdminNetworkPolicy`/`EgressFirewall` behaviour, RHCOS kernel behaviour, RHOAI operator
+  integration, tenant isolation across projects on the target stack, or any of the epic's
+  release decision gates. Record Kind results as development evidence only; the
+  qualification runs on the target RHOAI 3.7 installation against the Phase 1 stories
+  ([RHAI-152030](https://redhat.atlassian.net/browse/RHAI-152030),
+  [RHAI-152031](https://redhat.atlassian.net/browse/RHAI-152031),
+  [RHAI-152032](https://redhat.atlassian.net/browse/RHAI-152032)).
 
 ## LLM emulator
 

@@ -1,0 +1,23 @@
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+# A single control-plane node, with the default CNI disabled so a policy-enforcing
+# one (Calico, pinned and applied by `k8s-tests cluster` when CNI=calico) can be
+# installed instead of kindnet. kindnet accepts NetworkPolicy objects but does not
+# enforce them, which makes any egress-denial result from a kindnet cluster
+# meaningless.
+#
+# The certs.d config path is what lets `k8s-tests images-all` publish locally built
+# images to a registry container and have the node pull them over plain HTTP: the
+# harness writes a hosts.toml per node under /etc/containerd/certs.d/localhost:<port>.
+# Keep this patch in step with hack/kind/cluster.yaml.
+containerdConfigPatches:
+  - |-
+    [plugins."io.containerd.grpc.v1.cri".registry]
+      config_path = "/etc/containerd/certs.d"
+# The Calico manifest the harness applies after creation expects this subnet;
+# it is Calico's own default for the pod network.
+networking:
+  disableDefaultCNI: true
+  podSubnet: "192.168.0.0/16"
+nodes:
+  - role: control-plane

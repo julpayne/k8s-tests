@@ -1,0 +1,386 @@
+"""The OpenShell gateway path: settings, dry-run rendering, the CNI warning, CLI wiring."""
+
+from __future__ import annotations
+
+import subprocess
+
+import pytest
+from click.testing import CliRunner
+
+from harness import cli, cluster, openshell
+from harness.cluster import CALICO_MANIFEST
+from harness.config import DEFAULT_AGENT_SANDBOX_MANIFEST, SETTINGS, Settings
+from harness.shell import HarnessError
+
+
+@pytest.fixture
+def runner() -> CliRunner:
+    return CliRunner()
+
+
+def invoke(runner: CliRunner, *arguments: str, env: dict[str, str] | None = None):
+    return runner.invoke(cli.cli, [str(argument) for argument in arguments], obj=None, catch_exceptions=False, env=env)
+
+
+def test_defaults():
+    settings = Settings()
+    assert settings.openshell is False
+    assert settings.openshell_namespace == "openshell"
+    assert settings.openshell_release == "openshell"
+    assert settings.openshell_chart == "oci://quay.io/ai-openshell/charts/openshell"
+    assert settings.openshell_chart_version == "0.1.12"
+    assert settings.openshell_allow_unauthenticated == "true"
+    assert settings.cni == "kindnet"
+    assert "v1.0.14" in settings.agent_sandbox_manifest
+    assert "latest/download" not in settings.agent_sandbox_manifest
+
+
+def test_the_openshell_settings_are_a_flag_and_variables_like_the_rest():
+    openshell_settings = [
+        setting for setting in SETTINGS if setting.envvar.startswith(("OPENSHELL", "AGENT_SANDBOX", "CNI"))
+    ]
+    assert len(openshell_settings) == 8
+    for setting in openshell_settings:
+        assert setting.option.startswith("--")
+        assert setting.envvar
+
+
+def test_cni_is_a_choice_between_kindnet_and_calico():
+    choice = next(setting for setting in SETTINGS if setting.envvar == "CNI")
+    assert choice.choices == ("kindnet", "calico")
+
+
+def test_the_calico_manifest_is_pinned():
+    assert CALICO_MANIFEST.startswith("https://")
+    assert "v3.29" in CALICO_MANIFEST
+    assert "latest" not in CALICO_MANIFEST
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("true", True),
+        ("1", True),
+        ("yes", True),
+        ("on", True),
+        ("TRUE", True),
+        ("false", False),
+        ("0", False),
+        ("", False),
+    ],
+)
+def test_truthy(value, expected):
+    assert openshell.truthy(value) is expected
+
+
+def test_a_dry_run_prints_every_command_and_touches_nothing(monkeypatch, capsys):
+    def explode(*args, **kwargs):
+        raise AssertionError("a dry run must not run anything")
+
+    monkeypatch.setattr(openshell, "run", explode)
+    monkeypatch.setattr(openshell, "require_tool", explode)
+    monkeypatch.setattr(openshell, "kube", explode)
+    monkeypatch.setattr(openshell.subprocess, "Popen", explode)
+
+    openshell.install_openshell(Settings(), dry_run=True)
+    out = capsys.readouterr().out
+
+    assert f"apply -f {DEFAULT_AGENT_SANDBOX_MANIFEST}" in out
+    assert "rollout status deployment/agent-sandbox-controller --timeout=300s" in out
+    assert "create namespace openshell --dry-run=client -o yaml" in out
+    assert "apply -f -" in out
+    assert (
+        "helm upgrade --install openshell oci://quay.io/ai-openshell/charts/openshell "
+        "--version 0.1.12 --namespace openshell --wait --timeout 300s" in out
+    )
+    assert "server.drivers.kubernetes.workspaceMode=shared" in out
+    assert "server.sandboxNamespace=openshell" in out
+    assert "workload.kind=statefulset" in out
+    assert "fullnameOverride=openshell" in out
+    assert "server.auth.allowUnauthenticatedUsers=true" in out
+    assert "rollout status statefulset/openshell --timeout=300s" in out
+    assert "port-forward statefulset/openshell" in out
+    assert "nothing was installed" in out
+
+
+def test_a_dry_run_omits_the_auth_flag_when_authentication_is_wanted(monkeypatch, capsys):
+    monkeypatch.setattr(openshell, "run", lambda *args, **kwargs: None)
+    openshell.install_openshell(Settings(openshell_allow_unauthenticated="false"), dry_run=True)
+    assert "allowUnauthenticatedUsers" not in capsys.readouterr().out
+
+
+def test_a_dry_run_renders_the_pin_the_caller_chose(capsys):
+    openshell.install_openshell(Settings(openshell_chart_version="0.1.13", openshell_release="gateway"), dry_run=True)
+    out = capsys.readouterr().out
+    assert "--version 0.1.13" in out
+    assert "fullnameOverride=gateway" in out
+
+
+def test_helm_missing_stops_the_install_before_any_command(monkeypatch, tmp_path):
+    monkeypatch.setenv("PATH", str(tmp_path))
+    with pytest.raises(HarnessError, match="helm is not installed"):
+        openshell.install_openshell(Settings())
+
+
+def test_the_cli_reports_a_missing_helm_without_a_traceback(runner, monkeypatch, tmp_path):
+    monkeypatch.setenv("PATH", str(tmp_path))
+    result = invoke(runner, "openshell")
+    assert result.exit_code == 1
+    assert "helm is not installed" in result.output
+
+
+def test_a_reported_version_matching_the_pin_is_accepted():
+    assert openshell.check_reported_version({"readyz": '{"status": "ok", "version": "v0.1.12"}'}, "0.1.12") == "v0.1.12"
+    assert openshell.check_reported_version({"readyz": '{"version": "0.1.12"}'}, "v0.1.12") == "0.1.12"
+
+
+def test_a_reported_version_that_is_not_the_pin_is_refused():
+    with pytest.raises(HarnessError, match="reports version 0.1.13"):
+        openshell.check_reported_version({"readyz": '{"version": "0.1.13"}'}, "0.1.12")
+
+
+def test_a_version_nested_in_the_json_is_found():
+    body = '{"status": {"gateway": {"version": "0.1.12"}}}'
+    assert openshell.check_reported_version({"readyz": body}, "0.1.12") == "0.1.12"
+
+
+def test_a_plain_text_body_mentioning_the_pin_is_accepted():
+    assert openshell.check_reported_version({"readyz": "ready, openshell 0.1.12"}, "0.1.12") == "0.1.12"
+
+
+def test_an_unreadable_body_is_refused():
+    with pytest.raises(HarnessError, match="could not find a version"):
+        openshell.check_reported_version({"readyz": "nope"}, "0.1.12")
+
+
+def _version_result(git_version: str):
+    def fake_run(command, **kwargs):
+        argv = [str(part) for part in command]
+        stdout = f'{{"serverVersion": {{"gitVersion": "{git_version}"}}}}' if git_version else ""
+        return subprocess.CompletedProcess(argv, 0 if git_version else 1, stdout, "")
+
+    return fake_run
+
+
+def test_a_kubernetes_older_than_1_29_is_refused(monkeypatch):
+    monkeypatch.setattr(openshell, "run", _version_result("v1.28.1"))
+    with pytest.raises(HarnessError, match="1.29"):
+        openshell.require_server_version(Settings())
+
+
+def test_kubernetes_1_29_or_newer_passes(monkeypatch):
+    monkeypatch.setattr(openshell, "run", _version_result("v1.29.0"))
+    openshell.require_server_version(Settings())
+
+
+def test_an_unreadable_server_version_is_refused(monkeypatch):
+    monkeypatch.setattr(openshell, "run", _version_result(""))
+    with pytest.raises(HarnessError, match="cannot read the server version"):
+        openshell.require_server_version(Settings())
+
+
+def test_a_cluster_with_no_storageclass_is_warned(monkeypatch, capsys):
+    monkeypatch.setattr(openshell, "kube", lambda settings, *args, **kwargs: "")
+    openshell.require_default_storage_class(Settings())
+    assert "no StorageClass" in capsys.readouterr().err
+
+
+def test_a_cluster_with_a_default_storageclass_is_quiet(monkeypatch, capsys):
+    def fake_kube(settings, *args, **kwargs):
+        if "-o" in args:
+            return "storageclass.kubernetes.io/standard"
+        return "NAME\nstandard (default)"
+
+    monkeypatch.setattr(openshell, "kube", fake_kube)
+    openshell.require_default_storage_class(Settings())
+    assert capsys.readouterr().err == ""
+
+
+def test_a_cluster_with_no_default_storageclass_is_warned(monkeypatch, capsys):
+    def fake_kube(settings, *args, **kwargs):
+        if "-o" in args:
+            return "storageclass.kubernetes.io/standard"
+        return "NAME\nstandard"
+
+    monkeypatch.setattr(openshell, "kube", fake_kube)
+    openshell.require_default_storage_class(Settings())
+    assert "no StorageClass is marked default" in capsys.readouterr().err
+
+
+def test_kindnet_warns_loudly_that_isolation_is_not_real(monkeypatch, capsys):
+    monkeypatch.setattr(cluster, "kube", lambda settings, *args, **kwargs: "pod/kindnet-abcde\npod/coredns-12345\n")
+    cluster.warn_on_policy_cni(Settings())
+    err = capsys.readouterr().err
+    assert "NetworkPolicy" in err
+    assert "kindnet" in err
+    assert "CNI=calico" in err
+
+
+def test_calico_does_not_warn(monkeypatch, capsys):
+    monkeypatch.setattr(cluster, "kube", lambda settings, *args, **kwargs: "pod/calico-node-abcde\npod/coredns-12345\n")
+    cluster.warn_on_policy_cni(Settings())
+    assert capsys.readouterr().err == ""
+
+
+def test_cilium_does_not_warn(monkeypatch, capsys):
+    monkeypatch.setattr(cluster, "kube", lambda settings, *args, **kwargs: "pod/cilium-agent-abcde\n")
+    cluster.warn_on_policy_cni(Settings())
+    assert capsys.readouterr().err == ""
+
+
+def test_calico_cannot_be_switched_in_an_existing_kindnet_cluster(monkeypatch):
+    monkeypatch.setattr(cluster, "kube", lambda settings, *args, **kwargs: "pod/kindnet-abcde\n")
+    with pytest.raises(HarnessError, match="cannot switch CNI"):
+        cluster.ensure_calico(Settings(cni="calico"), created=False)
+
+
+def test_calico_is_applied_with_a_rollout_wait_on_a_fresh_cluster(monkeypatch):
+    calls: list[tuple[object, ...]] = []
+    monkeypatch.setattr(cluster, "kube", lambda settings, *args, **kwargs: calls.append(args) or "")
+    cluster.ensure_calico(Settings(cni="calico"), created=True)
+    apply = next(call for call in calls if "apply" in call)
+    assert CALICO_MANIFEST in apply
+    rollout = next(call for call in calls if "rollout" in call)
+    assert "daemonset/calico-node" in rollout
+
+
+def test_uninstall_removes_only_the_helm_release(monkeypatch, capsys):
+    calls: list[list[str]] = []
+
+    def fake_run(command, **kwargs):
+        calls.append([str(part) for part in command])
+        return subprocess.CompletedProcess([str(part) for part in command], 0, "", "")
+
+    monkeypatch.setattr(openshell, "run", fake_run)
+    monkeypatch.setattr(openshell, "require_tool", lambda name, hint="": name)
+    openshell.uninstall_openshell(Settings())
+    flat = [" ".join(call) for call in calls]
+    assert any(line.startswith("helm status openshell --namespace openshell") for line in flat)
+    assert any(line.startswith("helm uninstall openshell --namespace openshell") for line in flat)
+    assert not any("delete" in line for line in flat)
+    err = capsys.readouterr().err
+    assert "left in place" in err
+
+
+def test_uninstall_when_the_release_is_absent_installs_nothing(monkeypatch, capsys):
+    def fake_run(command, **kwargs):
+        argv = [str(part) for part in command]
+        return subprocess.CompletedProcess(argv, 1 if "status" in argv else 0, "", "not found")
+
+    monkeypatch.setattr(openshell, "run", fake_run)
+    monkeypatch.setattr(openshell, "require_tool", lambda name, hint="": name)
+    openshell.uninstall_openshell(Settings())
+    out = capsys.readouterr().out
+    assert "is not installed" in out
+
+
+def test_status_prints_the_controller_the_gateway_and_the_image(monkeypatch, capsys):
+    def fake_kube(settings, *args, **kwargs):
+        argv = " ".join(str(argument) for argument in args)
+        if "app=agent-sandbox-controller" in argv:
+            return "controller-table"
+        if "app.kubernetes.io/instance=openshell" in argv:
+            return "gateway-table"
+        if "jsonpath" in argv:
+            return "quay.io/ai-openshell/gateway:v0.1.12"
+        return ""
+
+    monkeypatch.setattr(openshell, "kube", fake_kube)
+    monkeypatch.setattr(openshell.shutil, "which", lambda name: None)
+    openshell.openshell_status(Settings())
+    out = capsys.readouterr().out
+    assert "controller-table" in out
+    assert "gateway-table" in out
+    assert "quay.io/ai-openshell/gateway:v0.1.12" in out
+    assert "helm is not installed" in out
+
+
+def test_the_openshell_command_wires_the_dry_run_flag(runner, monkeypatch):
+    seen: dict[str, object] = {}
+
+    def record(settings, *, dry_run):
+        seen.update(dry_run=dry_run)
+
+    monkeypatch.setattr(cli.openshell_ops, "install_openshell", record)
+    assert invoke(runner, "openshell", "--dry-run").exit_code == 0
+    assert seen == {"dry_run": True}
+    assert invoke(runner, "openshell").exit_code == 0
+    assert seen == {"dry_run": False}
+
+
+def test_openshell_status_and_uninstall_are_wired(runner, monkeypatch):
+    calls: list[str] = []
+    monkeypatch.setattr(cli.openshell_ops, "openshell_status", lambda settings: calls.append("status"))
+    monkeypatch.setattr(cli.openshell_ops, "uninstall_openshell", lambda settings: calls.append("uninstall"))
+    assert invoke(runner, "openshell-status").exit_code == 0
+    assert invoke(runner, "openshell-uninstall").exit_code == 0
+    assert calls == ["status", "uninstall"]
+
+
+def test_up_installs_openshell_after_the_operators(runner, monkeypatch):
+    calls: list[str] = []
+    monkeypatch.setattr(cli.image_ops, "check_operator_repo", lambda settings: calls.append("check"))
+    monkeypatch.setattr(cli.cluster_ops, "create", lambda settings: calls.append("cluster"))
+    monkeypatch.setattr(cli.image_ops, "build_load_path_images", lambda settings: calls.append("images"))
+    monkeypatch.setattr(cli.image_ops, "load", lambda settings: calls.append("load"))
+    monkeypatch.setattr(cli.deploy_ops, "deploy", lambda settings: calls.append("deploy"))
+    monkeypatch.setattr(cli.openshell_ops, "install_openshell", lambda settings: calls.append("openshell"))
+    assert invoke(runner, "up", "--openshell").exit_code == 0
+    assert calls == ["check", "cluster", "images", "load", "deploy", "openshell"]
+
+
+def test_up_without_openshell_never_installs_it(runner, monkeypatch):
+    def explode(settings):
+        raise AssertionError("the default up path must not touch OpenShell")
+
+    monkeypatch.setattr(cli.image_ops, "check_operator_repo", lambda settings: None)
+    monkeypatch.setattr(cli.cluster_ops, "create", lambda settings: None)
+    monkeypatch.setattr(cli.image_ops, "build_load_path_images", lambda settings: None)
+    monkeypatch.setattr(cli.image_ops, "load", lambda settings: None)
+    monkeypatch.setattr(cli.deploy_ops, "deploy", lambda settings: None)
+    monkeypatch.setattr(cli.openshell_ops, "install_openshell", explode)
+    assert invoke(runner, "up").exit_code == 0
+
+
+def test_openshell_1_installs_openshell_after_the_operators(runner, monkeypatch):
+    calls: list[str] = []
+    monkeypatch.setattr(cli.image_ops, "check_operator_repo", lambda settings: calls.append("check"))
+    monkeypatch.setattr(cli.cluster_ops, "create", lambda settings: calls.append("cluster"))
+    monkeypatch.setattr(cli.image_ops, "build_load_path_images", lambda settings: calls.append("images"))
+    monkeypatch.setattr(cli.image_ops, "load", lambda settings: calls.append("load"))
+    monkeypatch.setattr(cli.deploy_ops, "deploy", lambda settings: calls.append("deploy"))
+    monkeypatch.setattr(cli.openshell_ops, "install_openshell", lambda settings: calls.append("openshell"))
+    result = invoke(runner, "up", env={"OPENSHELL": "1"})
+    assert result.exit_code == 0
+    assert calls[-1] == "openshell"
+
+
+def test_the_environment_carries_the_openshell_settings_into_the_run(runner, monkeypatch):
+    seen: dict[str, object] = {}
+
+    def record(settings, *, dry_run):
+        seen.update(settings=settings)
+
+    monkeypatch.setattr(cli.openshell_ops, "install_openshell", record)
+    result = invoke(
+        runner,
+        "openshell",
+        env={"OPENSHELL_CHART_VERSION": "0.1.13", "OPENSHELL_NAMESPACE": "sandboxes", "CNI": "calico"},
+    )
+    assert result.exit_code == 0
+    settings = seen["settings"]
+    assert settings.openshell_chart_version == "0.1.13"
+    assert settings.openshell_namespace == "sandboxes"
+    assert settings.cni == "calico"
+
+
+def test_the_environment_overrides_the_dry_run_rendering(runner, capsys):
+    result = invoke(runner, "openshell", "--dry-run", env={"OPENSHELL_ALLOW_UNAUTHENTICATED": "false"})
+    assert result.exit_code == 0
+    assert "allowUnauthenticatedUsers" not in result.output
+
+
+def test_help_lists_the_openshell_commands(runner):
+    output = invoke(runner, "--help").output
+    for command in ("openshell", "openshell-status", "openshell-uninstall"):
+        assert command in output

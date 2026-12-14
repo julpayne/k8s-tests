@@ -17,6 +17,7 @@ import click
 from harness import cluster as cluster_ops
 from harness import deploy as deploy_ops
 from harness import images as image_ops
+from harness import openshell as openshell_ops
 from harness import resources
 from harness import summary as summary_ops
 from harness import tests as test_ops
@@ -242,12 +243,18 @@ def up(settings: Settings) -> None:
     `--trustyai-service-img`, `--kube-rbac-proxy-img`, `--lmes-img`, `--mlflow-img`,
     `--emulator-img` - is loaded when the engine's store holds it, and left to the cluster
     to pull otherwise.
+
+    With `--openshell` (OPENSHELL=1), the OpenShell gateway and the Agent Sandbox
+    controller it needs are installed after the operators; Helm is required only then.
+    The default `up` path is unchanged and never invokes Helm.
     """
     image_ops.check_operator_repo(settings)
     cluster_ops.create(settings)
     image_ops.build_load_path_images(settings)
     image_ops.load(settings)
     deploy_ops.deploy(settings)
+    if settings.openshell:
+        openshell_ops.install_openshell(settings)
 
 
 @cli.command("up-registry")
@@ -276,6 +283,39 @@ def status(settings: Settings) -> None:
 def logs(settings: Settings) -> None:
     """Tail the operator logs."""
     cluster_ops.logs(settings)
+
+
+@cli.command()
+@click.option("--dry-run", is_flag=True, default=False, help="print the commands without a cluster or Helm")
+@click.pass_obj
+def openshell(settings: Settings, dry_run: bool) -> None:
+    """Install the Agent Sandbox controller and the pinned OpenShell gateway.
+
+    Applies AGENT_SANDBOX_MANIFEST, creates the sandbox namespace (shared workspace
+    mode), and installs the chart named by OPENSHELL_CHART at OPENSHELL_CHART_VERSION —
+    pinned to 0.1.12 with the Go SDK. Re-running performs the upgrade and re-verifies.
+    Kind's kindnet does not enforce the NetworkPolicies the gateway creates; use
+    `CNI=calico` for any denial test, or record functional results only.
+    """
+    openshell_ops.install_openshell(settings, dry_run=dry_run)
+
+
+@cli.command("openshell-status")
+@click.pass_obj
+def openshell_status(settings: Settings) -> None:
+    """Show the Agent Sandbox controller, the OpenShell gateway and their versions."""
+    openshell_ops.openshell_status(settings)
+
+
+@cli.command("openshell-uninstall")
+@click.pass_obj
+def openshell_uninstall(settings: Settings) -> None:
+    """Remove the OpenShell gateway Helm release.
+
+    Only the release is removed: the namespace, its PVCs and the cluster-scoped
+    Agent Sandbox controller and CRDs remain; `k8s-tests down` removes everything.
+    """
+    openshell_ops.uninstall_openshell(settings)
 
 
 @cli.command(params=_adapter_params())

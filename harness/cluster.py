@@ -15,6 +15,15 @@ NODE_LABEL = "io.x-k8s.kind.cluster"
 # How long a just-started node gets before the API server has to answer.
 DEFAULT_API_TIMEOUT = 300
 
+# Pinned Calico manifest, applied after cluster creation when CNI=calico. Pinned
+# to an explicit patch release; never a `latest` URL, so a recreated cluster gets
+# the same CNI every time.
+CALICO_MANIFEST = "https://raw.githubusercontent.com/projectcalico/calico/v3.29.1/manifests/calico.yaml"
+
+# What pods in kube-system prove the cluster can enforce a NetworkPolicy. Kind's
+# kindnet is not on this list: it accepts NetworkPolicy objects and ignores them.
+POLICY_CNI_MARKERS = ("calico-node", "cilium")
+
 
 def kind_environment(settings: Settings, provider: str = "") -> dict[str, str]:
     """The environment Kind runs in, with the provider the cluster was created with.
@@ -134,6 +143,43 @@ def wait_for_api(settings: Settings) -> None:
     raise HarnessError(f"the API server for {settings.kube_context} did not become reachable within {settings.timeout}")
 
 
+def policy_enforced(settings: Settings) -> bool:
+    """Whether a policy-enforcing CNI (Calico or Cilium) runs in this cluster."""
+    pods = kube(settings, "-n", "kube-system", "get", "pods", "-o", "name", check=False, capture=True)
+    return any(marker in pods for marker in POLICY_CNI_MARKERS)
+
+
+def warn_on_policy_cni(settings: Settings) -> None:
+    """Say loudly when the cluster cannot enforce NetworkPolicy (never silently)."""
+    if policy_enforced(settings):
+        return
+    warn(
+        "no policy-enforcing CNI (Calico or Cilium) found: the Kind default kindnet accepts "
+        "NetworkPolicy objects but does not enforce them, so sandbox egress isolation is not "
+        "real on this cluster; record functional results only, never isolation results "
+        "(recreate the cluster with CNI=calico for a cluster that enforces them)"
+    )
+
+
+def ensure_calico(settings: Settings, created: bool) -> None:
+    """Apply the pinned Calico manifest and wait for `calico-node`, or refuse the switch.
+
+    A Kind cluster created with kindnet cannot take over the pod network afterwards,
+    so an existing kindnet cluster with CNI=calico requested is stopped with the way
+    out instead of being quietly left non-enforcing or left to run two CNIs.
+    """
+    if not created and not policy_enforced(settings):
+        raise HarnessError(
+            f"CNI=calico was requested but Kind cluster {settings.kind_cluster} already exists and was "
+            "created without it; a Kind cluster cannot switch CNI after creation. "
+            "Run 'k8s-tests down' and create it again with CNI=calico."
+        )
+    info(f"applying the pinned Calico manifest ({CALICO_MANIFEST})")
+    kube(settings, "apply", "-f", CALICO_MANIFEST)
+    info("waiting for the Calico node rollout")
+    kube(settings, "-n", "kube-system", "rollout", "status", "daemonset/calico-node", f"--timeout={settings.timeout}")
+
+
 def create(settings: Settings) -> None:
     """Create the Kind cluster (idempotent), wake its nodes up, and wait for them."""
     require_tool(settings.kind, "install kind, or set KIND to its path")
@@ -141,8 +187,19 @@ def create(settings: Settings) -> None:
 
     if settings.kind_cluster in clusters(settings):
         info(f"Kind cluster {settings.kind_cluster} already exists")
+        created = False
     else:
-        config = resources.resolve(settings.kind_config, resources.kind_config())
+        if settings.cni == "calico" and not settings.kind_config:
+            info("CNI=calico: creating the cluster without the default CNI")
+            default = resources.kind_calico_config()
+        else:
+            if settings.cni == "calico":
+                warn(
+                    "KIND_CONFIG is set; the Calico manifest will still be applied after creation — "
+                    "the config has to disable the default CNI for that to make sense"
+                )
+            default = resources.kind_config()
+        config = resources.resolve(settings.kind_config, default)
         if not config.is_file():
             raise HarnessError(f"no Kind configuration at {config}; set KIND_CONFIG to one")
         command: list[object] = [
@@ -157,12 +214,20 @@ def create(settings: Settings) -> None:
         if settings.kind_node_image:
             command += ["--image", settings.kind_node_image]
         info(f"creating Kind cluster {settings.kind_cluster}")
-        run([*command, "--wait", "5m"], env=kind_environment(settings))
+        # A cluster without a CNI never becomes Ready, so Kind's own readiness wait
+        # can only time out; Calico is applied right after the API answers and the
+        # nodes are waited on after that.
+        wait = "0s" if settings.cni == "calico" and not settings.kind_config else "5m"
+        run([*command, "--wait", wait], env=kind_environment(settings))
+        created = True
 
     start_nodes(settings)
     start_registry(settings)
     wait_for_api(settings)
+    if settings.cni == "calico":
+        ensure_calico(settings, created)
     kube(settings, "wait", "--for=condition=Ready", "nodes", "--all", f"--timeout={settings.timeout}")
+    warn_on_policy_cni(settings)
     info(f"Kind cluster {settings.kind_cluster} is ready on context {settings.kube_context}")
 
 
@@ -209,19 +274,24 @@ def status(settings: Settings) -> None:
 
 
 __all__ = [
+    "CALICO_MANIFEST",
     "DEFAULT_API_TIMEOUT",
     "NODE_LABEL",
+    "POLICY_CNI_MARKERS",
     "clusters",
     "create",
     "delete",
+    "ensure_calico",
     "kind_environment",
     "kube",
     "kube_result",
     "logs",
     "node_containers",
+    "policy_enforced",
     "start_nodes",
     "start_registry",
     "status",
     "timeout_seconds",
     "wait_for_api",
+    "warn_on_policy_cni",
 ]
