@@ -68,6 +68,7 @@ from utilities.evalhub import (
     submit_job,
     wait_for_container_env,
     wait_for_job,
+    wait_for_rollout,
 )
 from utilities.model import ModelEndpoint
 from utilities.portforward import allocate_local_ports, port_forward, release_local_ports
@@ -252,8 +253,11 @@ def job_network_policy_disabled(
     api_version = evalhub_api_version(api_client)
     current = read_evalhub(dynamic_client, api_version, EVALHUB_NAME, evalhub_instance_namespace)
     env_now = list((current.get("spec") or {}).get("env") or [])
-    previous = next(
-        (entry.get("value") for entry in env_now if entry.get("name") == DISABLE_JOB_NETWORK_POLICY),
+    # The whole entry, not just its value: an entry set through valueFrom has no
+    # literal value, and dropping it on restore would leave the instance without
+    # the setting it had before this section ran.
+    original = next(
+        (entry for entry in env_now if entry.get("name") == DISABLE_JOB_NETWORK_POLICY),
         None,
     )
 
@@ -264,8 +268,8 @@ def job_network_policy_disabled(
             for entry in list((observed.get("spec") or {}).get("env") or [])
             if entry.get("name") != DISABLE_JOB_NETWORK_POLICY
         ]
-        if previous is not None:
-            env.append({"name": DISABLE_JOB_NETWORK_POLICY, "value": previous})
+        if original is not None:
+            env.append(original)
         patch_instance_spec(
             dynamic_client,
             api_version,
@@ -273,14 +277,20 @@ def job_network_policy_disabled(
             evalhub_instance_namespace,
             {"env": env},
         )
-        wait_for_container_env(
-            apps_client,
-            EVALHUB_NAME,
-            evalhub_instance_namespace,
-            EVALHUB_CONTAINER_NAME,
-            DISABLE_JOB_NETWORK_POLICY,
-            previous or "",
-        )
+        if original is not None and original.get("valueFrom") is not None:
+            # A valueFrom entry resolves at runtime, so no literal value can be
+            # waited for; the rollout completing with the restored template is
+            # the observable.
+            wait_for_rollout(apps_client, EVALHUB_NAME, evalhub_instance_namespace)
+        else:
+            wait_for_container_env(
+                apps_client,
+                EVALHUB_NAME,
+                evalhub_instance_namespace,
+                EVALHUB_CONTAINER_NAME,
+                DISABLE_JOB_NETWORK_POLICY,
+                (original or {}).get("value") or "",
+            )
 
     # Register before mutation so a failed setup still restores the prior value.
     request.addfinalizer(restore_job_network_policy)
