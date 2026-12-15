@@ -210,12 +210,14 @@ def contrib_image(core_client: client.CoreV1Api, namespace: str) -> str:
     """
     image = os.environ.get(IMAGE_VAR, "").strip()
     if not image:
+        # No pytrace here: pytest.skip takes no such keyword (pytest.fail does), so the
+        # skip itself would raise TypeError and the section would error instead of
+        # skipping - the same defect the refused-job guard had, hit live in the first run.
         pytest.skip(
             "LM_EVAL_IMG is unset, so the lm_evaluation_harness provider runs the operator's pin - not the "
             "contrib lm-eval build this section is about. Run 'k8s-tests --lm-eval-img <image> up' (it "
             "builds the adapter from EVALHUB_CONTRIB_REPO and stages the provider's image param), then this "
-            "section against the same value.",
-            pytrace=False,
+            "section against the same value."
         )
     # The ConfigMap is labelled with the hyphenated name and keyed with the id, so the
     # data entry is named here: the label alone would look for lm-evaluation-harness.yaml.
