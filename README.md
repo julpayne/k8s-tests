@@ -572,7 +572,12 @@ Read this before recording anything from it:
   NetworkPolicies the gateway creates and ignores them, so egress-denial results from it
   are meaningless. Use `CNI=calico` for any denial test: it creates the cluster with the
   default CNI disabled and applies a pinned Calico manifest (v3.29.1), which enforces
-  them. A kindnet cluster cannot be switched after creation — `k8s-tests down` first.
+  them. The networking block is built in code from the one shipped Kind config, so there
+  is nothing to keep in step; a custom `KIND_CONFIG` keeps its other settings, and a
+  `networking` block that fights Calico (`disableDefaultCNI` not true, or a `podSubnet`
+  other than `192.168.0.0/16`), or a config that does not parse, is refused before
+  anything is created. A kindnet cluster cannot be switched after creation — `k8s-tests
+  down` first.
   `cluster` warns loudly when no policy-enforcing CNI (Calico or Cilium) is found; with
   `CNI=calico`, verify enforcement with a curl probe pod before trusting it. With kindnet,
   record functional results only, never isolation results.

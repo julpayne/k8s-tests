@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import subprocess
+from pathlib import Path
 
 import pytest
+import yaml
 from click.testing import CliRunner
 
-from harness import cli, cluster, openshell
+from harness import cli, cluster, openshell, resources
 from harness.cluster import CALICO_MANIFEST
 from harness.config import DEFAULT_AGENT_SANDBOX_MANIFEST, SETTINGS, Settings
 from harness.shell import HarnessError
@@ -207,8 +209,17 @@ def test_a_cluster_with_no_default_storageclass_is_warned(monkeypatch, capsys):
     assert "no StorageClass is marked default" in capsys.readouterr().err
 
 
+def pod_list(stdout: str, *, returncode: int = 0, stderr: str = ""):
+    """A `kube_result` stand-in for reading the kube-system pod list."""
+
+    def fake_kube_result(settings, *args, **kwargs):
+        return subprocess.CompletedProcess(["kubectl"], returncode, stdout, stderr)
+
+    return fake_kube_result
+
+
 def test_kindnet_warns_loudly_that_isolation_is_not_real(monkeypatch, capsys):
-    monkeypatch.setattr(cluster, "kube", lambda settings, *args, **kwargs: "pod/kindnet-abcde\npod/coredns-12345\n")
+    monkeypatch.setattr(cluster, "kube_result", pod_list("pod/kindnet-abcde\npod/coredns-12345\n"))
     cluster.warn_on_policy_cni(Settings())
     err = capsys.readouterr().err
     assert "NetworkPolicy" in err
@@ -217,25 +228,49 @@ def test_kindnet_warns_loudly_that_isolation_is_not_real(monkeypatch, capsys):
 
 
 def test_calico_does_not_warn(monkeypatch, capsys):
-    monkeypatch.setattr(cluster, "kube", lambda settings, *args, **kwargs: "pod/calico-node-abcde\npod/coredns-12345\n")
+    monkeypatch.setattr(cluster, "kube_result", pod_list("pod/calico-node-abcde\npod/coredns-12345\n"))
     cluster.warn_on_policy_cni(Settings())
     assert capsys.readouterr().err == ""
 
 
 def test_cilium_does_not_warn(monkeypatch, capsys):
-    monkeypatch.setattr(cluster, "kube", lambda settings, *args, **kwargs: "pod/cilium-agent-abcde\n")
+    monkeypatch.setattr(cluster, "kube_result", pod_list("pod/cilium-agent-abcde\n"))
     cluster.warn_on_policy_cni(Settings())
     assert capsys.readouterr().err == ""
 
 
 def test_calico_cannot_be_switched_in_an_existing_kindnet_cluster(monkeypatch):
-    monkeypatch.setattr(cluster, "kube", lambda settings, *args, **kwargs: "pod/kindnet-abcde\n")
+    monkeypatch.setattr(cluster, "kube_result", pod_list("pod/kindnet-abcde\n"))
     with pytest.raises(HarnessError, match="cannot switch CNI"):
         cluster.ensure_calico(Settings(cni="calico"), created=False)
 
 
+def test_calico_and_kindnet_together_are_refused_on_an_existing_cluster(monkeypatch):
+    monkeypatch.setattr(cluster, "kube_result", pod_list("pod/kindnet-abcde\npod/calico-node-abcde\n"))
+    with pytest.raises(HarnessError, match="both"):
+        cluster.ensure_calico(Settings(cni="calico"), created=False)
+
+
+def test_a_failed_pod_listing_stops_calico_before_anything_is_applied(monkeypatch):
+    applied: list[tuple[object, ...]] = []
+    monkeypatch.setattr(cluster, "kube", lambda settings, *args, **kwargs: applied.append(args) or "")
+    monkeypatch.setattr(cluster, "kube_result", pod_list("", returncode=1, stderr="connection refused"))
+    with pytest.raises(HarnessError, match="cannot read the kube-system pods.*connection refused"):
+        cluster.ensure_calico(Settings(cni="calico"), created=False)
+    assert applied == []
+
+
+def test_a_failed_pod_listing_warns_that_enforcement_is_unknown(monkeypatch, capsys):
+    monkeypatch.setattr(cluster, "kube_result", pod_list("", returncode=1, stderr="connection refused"))
+    cluster.warn_on_policy_cni(Settings())
+    err = capsys.readouterr().err
+    assert "cannot verify whether the cluster enforces NetworkPolicy" in err
+    assert "connection refused" in err
+
+
 def test_calico_resumes_an_interrupted_bootstrap(monkeypatch):
     calls: list[tuple[object, ...]] = []
+    monkeypatch.setattr(cluster, "kube_result", pod_list(""))
     monkeypatch.setattr(cluster, "kube", lambda settings, *args, **kwargs: calls.append(args) or "")
     cluster.ensure_calico(Settings(cni="calico"), created=False)
     apply = next(call for call in calls if "apply" in call)
@@ -244,16 +279,15 @@ def test_calico_resumes_an_interrupted_bootstrap(monkeypatch):
 
 def test_calico_still_applies_on_an_existing_calico_cluster(monkeypatch):
     calls: list[tuple[object, ...]] = []
-    monkeypatch.setattr(
-        cluster, "kube", lambda settings, *args, **kwargs: calls.append(args) or "pod/calico-node-abcde\n"
-    )
+    monkeypatch.setattr(cluster, "kube_result", pod_list("pod/calico-node-abcde\n"))
+    monkeypatch.setattr(cluster, "kube", lambda settings, *args, **kwargs: calls.append(args) or "")
     cluster.ensure_calico(Settings(cni="calico"), created=False)
     apply = next(call for call in calls if "apply" in call)
     assert CALICO_MANIFEST in apply
 
 
 def test_calico_is_refused_on_an_existing_cilium_cluster(monkeypatch):
-    monkeypatch.setattr(cluster, "kube", lambda settings, *args, **kwargs: "pod/cilium-agent-abcde\n")
+    monkeypatch.setattr(cluster, "kube_result", pod_list("pod/cilium-agent-abcde\n"))
     with pytest.raises(HarnessError, match="cannot switch CNI"):
         cluster.ensure_calico(Settings(cni="calico"), created=False)
 
@@ -447,3 +481,151 @@ def test_help_lists_the_openshell_commands(runner):
     output = invoke(runner, "--help").output
     for command in ("openshell", "openshell-status", "openshell-uninstall"):
         assert command in output
+
+
+# --- The effective Kind configuration: built in code, refused on conflict ---
+
+
+def _create_probe(monkeypatch):
+    """Stub everything `create` touches past the config choice and record the kind command."""
+    seen: dict[str, object] = {}
+
+    def fake_run(command, **kwargs):
+        argv = [str(part) for part in command]
+        if "create" in argv:
+            config_index = argv.index("--config") + 1
+            seen["config_path"] = Path(argv[config_index])
+            seen["config"] = yaml.safe_load(Path(argv[config_index]).read_text())
+            seen["wait"] = argv[argv.index("--wait") + 1]
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(cluster, "clusters", lambda settings: [])
+    monkeypatch.setattr(cluster, "require_tool", lambda name, hint="": name)
+    monkeypatch.setattr(cluster, "run", fake_run)
+    monkeypatch.setattr(cluster, "start_nodes", lambda settings: None)
+    monkeypatch.setattr(cluster, "start_registry", lambda settings: None)
+    monkeypatch.setattr(cluster, "wait_for_api", lambda settings: None)
+    monkeypatch.setattr(cluster, "ensure_calico", lambda settings, created: None)
+    monkeypatch.setattr(cluster, "kube", lambda settings, *args, **kwargs: "")
+    monkeypatch.setattr(cluster, "warn_on_policy_cni", lambda settings: None)
+    return seen
+
+
+def test_create_with_kindnet_uses_the_shipped_config_and_waits_five_minutes(monkeypatch):
+    seen = _create_probe(monkeypatch)
+    cluster.create(Settings())
+    assert seen["wait"] == "5m"
+    assert seen["config_path"] == resources.kind_config()
+    assert seen["config"]["nodes"] == [{"role": "control-plane"}]
+
+
+def test_create_with_calico_builds_the_effective_config_in_code(monkeypatch):
+    seen = _create_probe(monkeypatch)
+    cluster.create(Settings(cni="calico"))
+    assert seen["wait"] == "0s"
+    assert seen["config"]["networking"] == {"disableDefaultCNI": True, "podSubnet": cluster.KIND_CALICO_POOL}
+    # The shipped settings are preserved; only the networking block is built.
+    assert seen["config"]["nodes"] == [{"role": "control-plane"}]
+    assert seen["config"]["containerdConfigPatches"]
+    # The temporary config is removed once the cluster exists.
+    assert not seen["config_path"].exists()
+
+
+def test_create_with_calico_and_a_compliant_custom_config_uses_it_as_is(tmp_path, monkeypatch):
+    custom = tmp_path / "kind.yaml"
+    custom.write_text(
+        "kind: Cluster\n"
+        "apiVersion: kind.x-k8s.io/v1alpha4\n"
+        "networking:\n"
+        "  disableDefaultCNI: true\n"
+        "  podSubnet: 192.168.0.0/16\n"
+        "nodes:\n"
+        "  - role: control-plane\n"
+        "kubeadmConfigPatches:\n"
+        "  - 'x'\n"
+    )
+    seen = _create_probe(monkeypatch)
+    cluster.create(Settings(cni="calico", kind_config=str(custom)))
+    assert seen["wait"] == "0s"
+    assert seen["config_path"] == custom
+    assert seen["config"]["kubeadmConfigPatches"] == ["x"]
+
+
+def test_create_with_calico_and_a_custom_config_without_networking_sets_it(tmp_path, monkeypatch):
+    custom = tmp_path / "kind.yaml"
+    custom.write_text("kind: Cluster\nnodes:\n  - role: control-plane\n")
+    seen = _create_probe(monkeypatch)
+    cluster.create(Settings(cni="calico", kind_config=str(custom)))
+    assert seen["wait"] == "0s"
+    assert seen["config_path"] != custom
+    assert seen["config"]["networking"] == {"disableDefaultCNI": True, "podSubnet": cluster.KIND_CALICO_POOL}
+    assert seen["config"]["nodes"] == [{"role": "control-plane"}]
+
+
+def test_create_with_calico_and_a_config_that_keeps_the_default_cni_is_refused(tmp_path, monkeypatch):
+    custom = tmp_path / "kind.yaml"
+    custom.write_text("kind: Cluster\nnetworking:\n  disableDefaultCNI: false\n")
+    seen = _create_probe(monkeypatch)
+    with pytest.raises(HarnessError, match="disableDefaultCNI"):
+        cluster.create(Settings(cni="calico", kind_config=str(custom)))
+    assert "config_path" not in seen
+
+
+def test_create_with_calico_and_a_conflicting_pod_subnet_is_refused(tmp_path, monkeypatch):
+    custom = tmp_path / "kind.yaml"
+    custom.write_text("kind: Cluster\nnetworking:\n  podSubnet: 10.244.0.0/16\n")
+    seen = _create_probe(monkeypatch)
+    with pytest.raises(HarnessError, match="podSubnet"):
+        cluster.create(Settings(cni="calico", kind_config=str(custom)))
+    assert "config_path" not in seen
+
+
+def test_create_with_a_custom_config_that_is_not_yaml_is_refused(tmp_path, monkeypatch):
+    custom = tmp_path / "kind.yaml"
+    custom.write_text("kind: [unclosed\n")
+    seen = _create_probe(monkeypatch)
+    with pytest.raises(HarnessError, match="cannot parse"):
+        cluster.create(Settings(cni="calico", kind_config=str(custom)))
+    assert "config_path" not in seen
+
+
+def test_create_with_a_custom_config_that_is_not_a_mapping_is_refused(tmp_path, monkeypatch):
+    custom = tmp_path / "kind.yaml"
+    custom.write_text("- just\n- a\n- list\n")
+    seen = _create_probe(monkeypatch)
+    with pytest.raises(HarnessError, match="not a mapping"):
+        cluster.create(Settings(cni="calico", kind_config=str(custom)))
+    assert "config_path" not in seen
+
+
+def test_create_with_kindnet_and_a_config_without_the_default_cni_warns_and_waits_zero(tmp_path, monkeypatch, capsys):
+    custom = tmp_path / "kind.yaml"
+    custom.write_text("kind: Cluster\nnetworking:\n  disableDefaultCNI: true\n  podSubnet: 192.168.0.0/16\n")
+    seen = _create_probe(monkeypatch)
+    cluster.create(Settings(kind_config=str(custom)))
+    assert seen["wait"] == "0s"
+    assert "disables the default CNI but CNI is not 'calico'" in capsys.readouterr().err
+
+
+def test_load_kind_config_refuses_a_missing_file(tmp_path):
+    with pytest.raises(HarnessError, match="cannot read"):
+        cluster.load_kind_config(tmp_path / "missing.yaml")
+
+
+def test_calico_kind_config_does_not_mutate_the_base():
+    base = {"nodes": [{"role": "control-plane"}]}
+    effective = cluster.calico_kind_config(base, Path("kind.yaml"))
+    assert "networking" not in base
+    assert effective["networking"] == {"disableDefaultCNI": True, "podSubnet": cluster.KIND_CALICO_POOL}
+
+
+def test_calico_kind_config_refuses_a_non_mapping_networking():
+    with pytest.raises(HarnessError, match="non-mapping"):
+        cluster.calico_kind_config({"networking": "yes"}, Path("kind.yaml"))
+
+
+def test_default_cni_disabled_reads_only_the_effective_config():
+    assert cluster.default_cni_disabled({"networking": {"disableDefaultCNI": True}})
+    assert not cluster.default_cni_disabled({"networking": {"disableDefaultCNI": False}})
+    assert not cluster.default_cni_disabled({"networking": "yes"})
+    assert not cluster.default_cni_disabled({})

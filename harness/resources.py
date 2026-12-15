@@ -15,7 +15,6 @@ TESTS = "tests"
 PYTEST_CONFIG = "pyproject.toml"
 CONFTEST = "conftest.py"
 KIND_CONFIG = Path("hack") / "kind" / "cluster.yaml"
-KIND_CALICO_CONFIG = Path("hack") / "kind" / "cluster-calico.yaml"
 EMULATOR_WRAPPER = Path("hack") / "emulator" / "auth_emulator.py"
 REPORT_LOGO = Path("docs") / "trustyai.png"
 
@@ -56,17 +55,6 @@ def kind_config() -> Path:
     return data_root() / KIND_CONFIG
 
 
-def kind_calico_config() -> Path:
-    """The Kind configuration for the Calico cluster, for any egress-denial result.
-
-    A kindnet cluster accepts NetworkPolicy objects but does not enforce them; this
-    one has the default CNI disabled so a pinned Calico manifest can be applied
-    instead. `k8s-tests cluster` selects it when CNI=calico and no KIND_CONFIG is
-    named.
-    """
-    return data_root() / KIND_CALICO_CONFIG
-
-
 def emulator_wrapper() -> Path:
     """The auth emulator script, mounted into the emulator pod as a ConfigMap."""
     return data_root() / EMULATOR_WRAPPER
@@ -88,7 +76,6 @@ __all__ = [
     "describe",
     "emulator_wrapper",
     "from_package",
-    "kind_calico_config",
     "kind_config",
     "package_data_root",
     "pytest_config",

@@ -1,7 +1,8 @@
 """The OpenShell gateway, installed optionally on the Kind cluster.
 
-Phase 1 of the sandboxed agent evaluation work (see `docs/openshell-phase-1-kind.md`
-and the RHAI-151961 epic). This is the development inner loop, not the evidence
+Phase 1 of the sandboxed agent evaluation work (see the "OpenShell gateway (optional)"
+section of the README, `README.md#openshell-gateway-optional`, and the RHAI-151961
+epic). This is the development inner loop, not the evidence
 source: Kind's default CNI (kindnet) accepts NetworkPolicy objects but does not
 enforce them, and Kind has no SCC/PSA, SELinux/MCS, OVN, Audit, or OpenShift
 namespace-UID allocation. Record functional results from it, never isolation results,
