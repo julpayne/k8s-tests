@@ -26,8 +26,7 @@ import shutil
 import socket
 import subprocess
 import time
-import urllib.error
-import urllib.request
+import urllib.parse
 from collections.abc import Sequence
 
 from harness.cluster import kube, timeout_seconds, warn_on_policy_cni
@@ -135,36 +134,122 @@ def _reported_version(body: str) -> str | None:
     return found[0] if found else None
 
 
-def _set_socket_timeout(response: http.client.HTTPResponse, timeout: float) -> None:
-    """Shrink the timeout of the socket under an open response to what is left.
+def _remaining(deadline: float) -> float:
+    """The time left before `deadline`, or a TimeoutError once it has passed."""
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("the gateway did not finish its response before the deadline")
+    return remaining
 
-    A socket timeout bounds one read at a time, never the response as a whole,
-    so the read loop shrinks it to the remaining budget before every read. The
-    socket sits behind CPython's buffered reader; where it cannot be reached,
-    each read keeps the timeout the request started with, and the deadline
-    check between reads still stops the loop.
+
+class _DeadlineResponseReader:
+    """The response's file-like `fp`, bounding every read by one absolute deadline.
+
+    http.client parses the status line and the headers through `fp.readline()`
+    and reads the body through `fp.read()`/`fp.read1()`. Every operation on this
+    file-like object shrinks the socket timeout to the time left before
+    `deadline` and raises TimeoutError once it has passed, so a gateway that
+    dribbles a byte at a time — fast enough that no socket timeout ever trips —
+    still cannot stretch the probe past its deadline, whether the dribble is in
+    the headers or in the body. Data already received stays buffered, so lines
+    are assembled out of the buffer and only each socket operation is timed.
     """
-    try:
-        response.fp.raw._sock.settimeout(timeout)  # CPython internals, best effort
-    except (AttributeError, OSError):
-        pass
+
+    def __init__(self, sock: socket.socket, deadline: float) -> None:
+        self._sock = sock
+        self._deadline = deadline
+        self._buffer = bytearray()
+        self.closed = False
+
+    def _recv(self, size: int) -> bytes:
+        self._sock.settimeout(_remaining(self._deadline))
+        return self._sock.recv(size)
+
+    def _take_from_buffer(self, size: int) -> bytes:
+        chunk = bytes(self._buffer[:size])
+        del self._buffer[:size]
+        return chunk
+
+    def _buffered_line(self, limit: int) -> bytes | None:
+        index = self._buffer.find(b"\n")
+        if index != -1:
+            end = index + 1
+        elif 0 <= limit <= len(self._buffer):
+            # A line at least `limit` bytes long is cut, never awaited forever.
+            end = limit
+        else:
+            return None
+        if limit >= 0:
+            end = min(end, limit)
+        return self._take_from_buffer(end)
+
+    def readline(self, limit: int = -1) -> bytes:
+        while True:
+            line = self._buffered_line(limit)
+            if line is not None:
+                return line
+            chunk = self._recv(4096)
+            if not chunk:
+                return self._take_from_buffer(len(self._buffer)) if self._buffer else b""
+            self._buffer += chunk
+
+    def read(self, size: int | None = -1) -> bytes:
+        if size is None or size < 0:
+            out = bytearray()
+            while True:
+                if self._buffer:
+                    out += self._take_from_buffer(len(self._buffer))
+                    continue
+                chunk = self.read1(65536)
+                if not chunk:
+                    return bytes(out)
+                out += chunk
+        out = bytearray()
+        while len(out) < size:
+            if self._buffer:
+                out += self._take_from_buffer(size - len(out))
+                continue
+            chunk = self._recv(size - len(out))
+            if not chunk:
+                break
+            out += chunk
+        return bytes(out)
+
+    def read1(self, size: int = -1) -> bytes:
+        if size is None or size < 0:
+            size = 65536
+        if self._buffer:
+            return self._take_from_buffer(size)
+        return self._recv(size)
+
+    def readinto(self, b: bytearray | memoryview) -> int:
+        data = self.read(len(b))
+        b[: len(data)] = data
+        return len(data)
+
+    def peek(self, size: int = -1) -> bytes:
+        if size is None or size < 0:
+            size = len(self._buffer)
+        return bytes(self._buffer[:size])
+
+    def close(self) -> None:
+        # The socket's lifetime is the connection's; the probe closes it in its finally block.
+        self.closed = True
 
 
 def _read_body(response: http.client.HTTPResponse, deadline: float) -> bytes:
     """Read the body in small chunks, never past `deadline`.
 
-    `read1` performs at most one buffered raw read per call, so setting the
-    socket timeout to the remaining budget before each read bounds the whole
-    body read, not just each socket operation: a gateway that dribbles the
-    response cannot stretch the probe past the deadline the way an unbounded
-    `read()` could.
+    `read1` performs at most one buffered read per call, and every read under
+    it goes through the deadline-enforcing reader, so a gateway that dribbles
+    the response cannot stretch the probe past the deadline the way an
+    unbounded `read()` could.
     """
     chunks: list[bytes] = []
     while True:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise TimeoutError("the gateway did not finish its response before the deadline")
-        _set_socket_timeout(response, remaining)
         chunk = response.read1(8192)
         if not chunk:
             return b"".join(chunks)
@@ -176,16 +261,43 @@ def _get(url: str, deadline: float) -> tuple[int, str] | None:
     if remaining <= 0:
         return None
     try:
-        # Never more time than is left before the deadline; the per-attempt cap
-        # applies only when the budget allows it.
-        with urllib.request.urlopen(url, timeout=min(HTTP_TIMEOUT, remaining)) as response:
-            body = _read_body(response, deadline)
+        parsed = urllib.parse.urlsplit(url)
+        port = parsed.port if parsed.port is not None else (443 if parsed.scheme == "https" else 80)
+    except ValueError:
+        warn(f"cannot probe {url!r}: the URL is not valid")
+        return None
+    connection_class = {"http": http.client.HTTPConnection, "https": http.client.HTTPSConnection}.get(parsed.scheme)
+    if connection_class is None or not parsed.hostname:
+        warn(f"cannot probe {url!r}: only http and https URLs with a host are supported")
+        return None
+    target = parsed.path or "/"
+    if parsed.query:
+        target = f"{target}?{parsed.query}"
+    # One absolute deadline for the whole probe, from the connect to the last
+    # body byte. urllib's urlopen could not honour it: the status line and the
+    # headers are read inside that one call, with no chance to shrink the
+    # socket timeout per operation or to raise when the budget is gone.
+    connection = connection_class(parsed.hostname, port, timeout=min(HTTP_TIMEOUT, remaining))
+    try:
+        connection.connect()
+        _remaining(deadline)  # the connect itself must not have eaten the budget
+        connection.request("GET", target)
+        sock = connection.sock
+        assert sock is not None  # connect() succeeded, so the request has a socket
+        response = http.client.HTTPResponse(sock, method="GET")
+        # Drop the makefile reader built in __init__; ours bounds every read by the deadline.
+        response.fp.close()
+        response.fp = _DeadlineResponseReader(sock, deadline)  # type: ignore[assignment]
+        response.begin()  # the status line and the headers are read under the same deadline
+        body = _read_body(response, deadline)
         return response.status, body.decode("utf-8", "replace")
-    except (urllib.error.URLError, OSError):
+    except (http.client.HTTPException, OSError):
         # Connection refused while the port-forward is not up yet, a read that
         # did not finish before the deadline, and a gateway answering without a
-        # 200: all are "not ready", not a crash.
+        # readable response: all are "not ready", not a crash.
         return None
+    finally:
+        connection.close()
 
 
 def poll_gateway_health(base: str, seconds: int) -> dict[str, str]:

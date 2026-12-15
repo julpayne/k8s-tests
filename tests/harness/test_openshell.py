@@ -824,3 +824,123 @@ def test_a_dribbling_gateway_cannot_stretch_the_read_past_the_deadline():
         server.server_close()
     assert result is None
     assert elapsed < 2
+
+
+def test_periodic_bytes_in_the_body_stop_the_probe_at_the_deadline():
+    """Bytes keep arriving within every socket-timeout window, so only the absolute deadline stops the probe."""
+
+    class PeriodicBytes(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Length", "64")
+            self.end_headers()
+            self.wfile.write(b"{")
+            self.wfile.flush()
+            for _ in range(400):  # about 8s of periodic bytes, far beyond the 0.5s budget
+                time.sleep(0.02)
+                try:
+                    self.wfile.write(b"x")
+                    self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError):
+                    return
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), PeriodicBytes)
+    server.daemon_threads = True
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        started = time.monotonic()
+        result = openshell._get(f"http://127.0.0.1:{server.server_port}/readyz", started + 0.5)
+        elapsed = time.monotonic() - started
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert result is None
+    assert elapsed < 2
+
+
+def test_periodic_bytes_in_the_headers_stop_the_probe_at_the_deadline():
+    """Header bytes keep arriving and the terminator never comes, so header parsing honours the same deadline."""
+
+    class DribblingHeaders(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.wfile.write(b"HTTP/1.1 200 OK\r\n")
+            self.wfile.flush()
+            for _ in range(400):  # about 8s of periodic header lines; the blank line that ends them never comes
+                time.sleep(0.02)
+                try:
+                    self.wfile.write(b"X-Padding: xxxxxxxxxxxxxxxx\r\n")
+                    self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError):
+                    return
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), DribblingHeaders)
+    server.daemon_threads = True
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        started = time.monotonic()
+        result = openshell._get(f"http://127.0.0.1:{server.server_port}/readyz", started + 0.5)
+        elapsed = time.monotonic() - started
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert result is None
+    assert elapsed < 2
+
+
+def test_get_returns_the_status_and_body_of_a_healthy_gateway():
+    class Healthy(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            body = b'{"version": "0.1.12"}'
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), Healthy)
+    server.daemon_threads = True
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        result = openshell._get(f"http://127.0.0.1:{server.server_port}/healthz", time.monotonic() + 5)
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert result == (200, '{"version": "0.1.12"}')
+
+
+def test_get_reads_a_chunked_response():
+    class Chunked(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_GET(self):
+            body = b'{"version": "0.1.12"}'
+            self.send_response(200)
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            self.wfile.write(f"{len(body):x}\r\n".encode() + body + b"\r\n0\r\n\r\n")
+            self.wfile.flush()
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), Chunked)
+    server.daemon_threads = True
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        result = openshell._get(f"http://127.0.0.1:{server.server_port}/healthz", time.monotonic() + 5)
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert result == (200, '{"version": "0.1.12"}')
