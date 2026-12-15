@@ -316,6 +316,11 @@ def test_lmes_only_selection_renders_the_default_services(
     )
 
 
+# The operand this check deploys pulls the NeMo Guardrails server image (~2.7 GB),
+# so it carries the nemo marker even though it is an lmeval-section check: the
+# standard section excludes nemo to keep the default run from paying for that pull,
+# and the lmeval section's own marker still selects it.
+@pytest.mark.nemo
 @release(min=OFFBOARDED_RELEASE)
 def test_lmes_only_selection_health_checks_the_default_service_operands(
     api_client: client.ApiClient,
