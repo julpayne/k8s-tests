@@ -440,14 +440,24 @@ def wait_for_module_condition(
     api_version: str,
     condition_type: str,
     status: str = "True",
+    message_contains: tuple[str, ...] = (),
     timeout: int = DEFAULT_WAIT_TIMEOUT,
 ) -> dict[str, Any]:
-    """Poll the module resource until `condition_type` reports `status`."""
+    """Poll the module resource until `condition_type` reports `status`.
+
+    `message_contains` narrows the wait to a condition whose message names every
+    given substring, under the same deadline. Without it the poll accepts any
+    condition reporting `status`, including one an earlier reconcile left behind,
+    so a check that just caused the condition to flip can read the stale message
+    and fail on an assertion the cluster had not caught up with yet.
+    """
     deadline = time.monotonic() + timeout
     observed: dict[str, Any] = {}
     while True:
         observed = read_module(dynamic_client=dynamic_client, api_version=api_version)
-        if module_condition(observed, condition_type) == status:
+        condition = module_conditions(observed).get(condition_type) or {}
+        message = condition.get("message") or ""
+        if condition.get("status") == status and all(part in message for part in message_contains):
             LOGGER.info("%s/%s %s=%s", MODULE_KIND, MODULE_CR_NAME, condition_type, status)
             return observed
         if time.monotonic() >= deadline:
@@ -461,9 +471,10 @@ def wait_for_module_condition(
             describe_module_conditions(observed),
         )
         time.sleep(WAIT_INTERVAL)
+    missing = "" if not message_contains else f" naming {' and '.join(message_contains)}"
     pytest.fail(
-        f"{MODULE_KIND}/{MODULE_CR_NAME} did not report {condition_type}={status} within {timeout}s; "
-        f"conditions: {describe_module_conditions(observed)}",
+        f"{MODULE_KIND}/{MODULE_CR_NAME} did not report {condition_type}={status}{missing} "
+        f"within {timeout}s; conditions: {describe_module_conditions(observed)}",
         pytrace=False,
     )
 

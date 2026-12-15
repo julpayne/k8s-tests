@@ -352,6 +352,7 @@ def test_lmes_only_selection_health_checks_the_default_service_operands(
         api_version,
         condition_type="Ready",
         status="False",
+        message_contains=("NEMO_GUARDRAILS", operand_namespace),
     )
     ready = module_conditions(module).get("Ready") or {}
     message = ready.get("message") or ""
