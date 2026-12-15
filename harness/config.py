@@ -219,7 +219,11 @@ SETTINGS: tuple[Setting, ...] = (
         field="lmes_img",
         envvar="LMES_IMG",
         default="",
-        help="lm_evaluation_harness adapter image; empty keeps the operator's pin",
+        help=(
+            "lm-evaluation-harness job image for the platform's LMES jobs (the "
+            "RELATED_IMAGE_ODH_TA_LMES_JOB_IMAGE / lmes-pod-image slot); empty keeps the "
+            "operator's pin. Not the contrib lm-eval provider image: that is LM_EVAL_IMG"
+        ),
     ),
     Setting(
         field="lm_eval_img",
