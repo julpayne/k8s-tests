@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import subprocess
 import tempfile
 import time
@@ -32,6 +33,7 @@ CALICO_MANIFEST = "https://raw.githubusercontent.com/projectcalico/calico/v3.29.
 # What pods or DaemonSets in kube-system prove the cluster can enforce a NetworkPolicy. Kind's
 # kindnet is not on this list: it accepts NetworkPolicy objects and ignores them.
 POLICY_CNI_MARKERS = ("calico-node", "cilium")
+CALICO_BOOTSTRAP = "k8s-tests.trustyai.org/calico-bootstrap"
 
 
 def kind_environment(settings: Settings, provider: str = "") -> dict[str, str]:
@@ -124,15 +126,23 @@ def start_registry(settings: Settings) -> None:
         start_container(settings, name)
 
 
-def timeout_seconds(timeout: str) -> int:
-    """A kubectl duration - `300s`, `5m`, a bare number - as seconds."""
+_DURATION_PART = re.compile(r"([0-9]+(?:\.[0-9]*)?|\.[0-9]+)(ns|us|µs|μs|ms|s|m|h)")
+_UNIT_SECONDS = {"ns": 1e-9, "us": 1e-6, "µs": 1e-6, "μs": 1e-6, "ms": 1e-3, "s": 1, "m": 60, "h": 3600}
+
+
+def timeout_seconds(timeout: str) -> float:
+    """Parse a nonnegative kubectl duration, including 1m30s, or bare seconds."""
     value = timeout.strip()
-    if value.isdigit():
-        return int(value)
-    for suffix, scale in (("s", 1), ("m", 60), ("h", 3600)):
-        if value.endswith(suffix) and value[: -len(suffix)].isdigit():
-            return int(value[: -len(suffix)]) * scale
-    return DEFAULT_API_TIMEOUT
+    if value.isascii() and value.isdigit():
+        return float(value)
+    offset = 0
+    seconds = 0.0
+    while part := _DURATION_PART.match(value, offset):
+        seconds += float(part[1]) * _UNIT_SECONDS[part[2]]
+        offset = part.end()
+    if not offset or offset != len(value):
+        raise HarnessError(f"invalid TIMEOUT {timeout!r}, expected a duration such as 300s or 1m30s")
+    return seconds
 
 
 def wait_for_api(settings: Settings) -> None:
@@ -190,8 +200,7 @@ def _cni_evidence(settings: Settings) -> str:
     Either lookup failing raises rather than reporting an empty cluster: without both
     halves there is no way to tell an interrupted bootstrap from a CNI whose pods are
     gone, and guessing "no CNI" is how a second CNI lands on an existing cluster.
-    Only when both listings succeed and show no CNI evidence is a cluster treated as
-    having no CNI installed.
+    Empty listings alone cannot rule out a CNI installed in another namespace.
     """
     return f"{_kube_system_pods(settings)}\n{_kube_system_daemonsets(settings)}"
 
@@ -290,24 +299,59 @@ def _write_temp_kind_config(config: dict) -> Path:
         return Path(handle.name)
 
 
-def ensure_calico(settings: Settings, created: bool) -> None:
-    """Apply the pinned Calico manifest and wait for `calico-node`, or refuse the switch.
+def _require_kind_context(settings: Settings) -> None:
+    """Allow aliases only when the API server and CA match Kind's own kubeconfig."""
+    # The output contains client keys. Suppress it on command and parse failures.
+    result = run(
+        [settings.kind, "get", "kubeconfig", "--name", settings.kind_cluster],
+        env=kind_environment(settings),
+        capture=True,
+        check=False,
+    )
+    if result.returncode:
+        raise HarnessError(f"cannot get kubeconfig for Kind cluster {settings.kind_cluster}")
+    try:
+        cluster = yaml.safe_load(result.stdout or "")["clusters"][0]["cluster"]
+        server = cluster["server"]
+        ca = cluster["certificate-authority-data"]
+    except (yaml.YAMLError, KeyError, IndexError, TypeError):
+        raise HarnessError(f"cannot identify Kind cluster {settings.kind_cluster} from its kubeconfig") from None
+    identity = kube(
+        settings,
+        "config",
+        "view",
+        "--minify",
+        "--flatten",
+        "--raw",
+        "-o",
+        r'jsonpath={.clusters[0].cluster.server}{"\n"}{.clusters[0].cluster.certificate-authority-data}',
+        capture=True,
+    )
+    if not server or not ca or identity.splitlines() != [server, ca]:
+        raise HarnessError(
+            f"context {settings.kube_context} does not match Kind cluster {settings.kind_cluster}. "
+            "Check KUBE_CONTEXT and KIND_CLUSTER before installing Calico."
+        )
 
-    A Kind cluster created with kindnet cannot take over the pod network afterwards,
-    so an existing kindnet cluster with CNI=calico requested is stopped with the way
-    out instead of being quietly left non-enforcing or left to run two CNIs. An
-    existing cluster already running a non-Calico policy CNI (Cilium), or one carrying
-    both kindnet and Calico, is stopped the same way: a calico-node rollout beside
-    either would still leave the other CNI as the network, so its readiness cannot be
-    reported as Calico taking over. A cluster whose pod and DaemonSet listings both
-    come back with no CNI evidence - a Calico bootstrap interrupted before the manifest
-    was applied - resumes the bootstrap instead of being refused. A kube-system listing
-    that fails is an error, not an empty list.
+
+def ensure_calico(settings: Settings, created: bool) -> None:
+    """Only bootstrap a new Kind cluster or resume a known Calico installation.
+
+    Other CNIs may live outside kube-system. Record our intent before applying
+    the manifest so an interrupted install can be distinguished from an unknown
+    network even when no Calico resources have been created yet.
     """
-    if not created:
+    _require_kind_context(settings)
+    if created:
+        kube(settings, "annotate", "namespace", "kube-system", f"{CALICO_BOOTSTRAP}=pending")
+        pending = True
+    else:
         evidence = _cni_evidence(settings)
         kindnet = "kindnet" in evidence
-        calico = "calico-node" in evidence
+        calico = any(
+            name == "daemonset.apps/calico-node" or name.startswith("pod/calico-node-")
+            for name in evidence.splitlines()
+        )
         other = [marker for marker in POLICY_CNI_MARKERS if marker != "calico-node" and marker in evidence]
         if other:
             raise HarnessError(
@@ -327,14 +371,38 @@ def ensure_calico(settings: Settings, created: bool) -> None:
                 "created without it; a Kind cluster cannot switch CNI after creation. "
                 "Run 'k8s-tests down' and create it again with CNI=calico."
             )
-        # No CNI at all, as far as the pod and DaemonSet listings can tell: a
-        # Calico bootstrap interrupted before the manifest was applied. Applying it
-        # now is what the fresh-create path does next. A Calico-only cluster
-        # re-applies the manifest and re-checks the rollout.
+        marker = kube(
+            settings,
+            "get",
+            "namespace",
+            "kube-system",
+            "-o",
+            f'go-template={{{{with .metadata.annotations}}}}{{{{index . "{CALICO_BOOTSTRAP}"}}}}{{{{end}}}}',
+            capture=True,
+        )
+        pending = marker == "pending"
+        if not calico:
+            if not pending:
+                raise HarnessError(
+                    f"cannot identify the CNI on {settings.kind_cluster} or verify an interrupted Calico bootstrap. "
+                    "Refusing to install a second CNI. Recreate the cluster with CNI=calico."
+                )
+            ready = kube(
+                settings,
+                "get",
+                "nodes",
+                "-o",
+                "jsonpath={.items[*].status.conditions[?(@.type=='Ready')].status}",
+                capture=True,
+            )
+            if set(ready.split()) != {"False"}:
+                raise HarnessError("cannot resume Calico bootstrap unless nodes are known to be NotReady")
     info(f"applying the pinned Calico manifest ({CALICO_MANIFEST})")
     kube(settings, "apply", "-f", CALICO_MANIFEST)
     info("waiting for the Calico node rollout")
     kube(settings, "-n", "kube-system", "rollout", "status", "daemonset/calico-node", f"--timeout={settings.timeout}")
+    if pending:
+        kube(settings, "annotate", "namespace", "kube-system", f"{CALICO_BOOTSTRAP}-")
 
 
 def create(settings: Settings) -> None:

@@ -114,16 +114,19 @@ def require_default_storage_class(settings: Settings) -> None:
         )
 
 
-def _reported_version(body: str) -> str | None:
-    """A version from a JSON health body, or None when it carries nothing readable."""
+def _reported_versions(body: str) -> list[str]:
+    """Read structured version fields or complete version tokens in plain text."""
     try:
         data = json.loads(body)
     except ValueError:
-        return None
+        return re.findall(r"(?<![\w.+-])[vV]?\d+\.\d+\.\d+(?:[-+][\w.+-]+)?(?![\w.+-])", body)
     found: list[str] = []
 
     def walk(node: object) -> None:
-        if isinstance(node, dict):
+        if isinstance(node, list):
+            for item in node:
+                walk(item)
+        elif isinstance(node, dict):
             for key, value in node.items():
                 if isinstance(value, str) and "version" in key.lower():
                     found.append(value)
@@ -131,7 +134,7 @@ def _reported_version(body: str) -> str | None:
                     walk(value)
 
     walk(data)
-    return found[0] if found else None
+    return found
 
 
 def _remaining(deadline: float) -> float:
@@ -300,7 +303,7 @@ def _get(url: str, deadline: float) -> tuple[int, str] | None:
         connection.close()
 
 
-def poll_gateway_health(base: str, seconds: int) -> dict[str, str]:
+def poll_gateway_health(base: str, seconds: float) -> dict[str, str]:
     """Poll /healthz and /readyz until both answer 200, or give up loudly."""
     deadline = time.monotonic() + seconds
     while time.monotonic() < deadline:
@@ -351,18 +354,18 @@ def check_reported_version(bodies: dict[str, str], expected: str) -> str:
     error, not a warning: installing v0.1.12 and getting something else is exactly
     the drift the pin exists to catch.
     """
+    pin = re.sub(r"^[vV]", "", expected)
+    reported = None
     for name in ("readyz", "healthz"):
-        body = bodies.get(name, "")
-        version = _reported_version(body)
-        if version:
-            if version.lstrip("vV") == expected.lstrip("vV"):
-                return version
-            raise HarnessError(
-                f"the OpenShell gateway reports version {version}; expected {expected} "
-                "(OPENSHELL_CHART_VERSION pins what is installed)"
-            )
-        if expected in body:
-            return expected
+        for version in _reported_versions(bodies.get(name, "")):
+            if version not in (pin, f"v{pin}", f"V{pin}"):
+                raise HarnessError(
+                    f"the OpenShell gateway reports version {version} on /{name}, expected {expected} "
+                    "(OPENSHELL_CHART_VERSION pins what is installed)"
+                )
+            reported = reported or version
+    if reported:
+        return reported
     excerpt = (bodies.get("readyz") or bodies.get("healthz") or "").strip()[:200]
     raise HarnessError(
         f"could not find a version in the gateway's /readyz response ({excerpt!r}); "
@@ -405,8 +408,8 @@ def wait_for_gateway(settings: Settings) -> str:
         f"{settings.openshell_namespace} (version {version})"
     )
     info(
-        f"  port-forward it with: {settings.kubectl} --context {settings.kube_context} "
-        f"-n {settings.openshell_namespace} port-forward statefulset/{settings.openshell_release} {port}:{port}"
+        f"  port-forward the gateway API with: {settings.kubectl} --context {settings.kube_context} "
+        f"-n {settings.openshell_namespace} port-forward service/{settings.openshell_release} 8080:grpc"
     )
     if truthy(settings.openshell_allow_unauthenticated):
         info("  it accepts unauthenticated clients (OPENSHELL_ALLOW_UNAUTHENTICATED=true);")
@@ -560,7 +563,7 @@ def openshell_status(settings: Settings) -> None:
         ),
     )
     for read in reads:
-        printed = kube(settings, *read, "--ignore-not-found", check=False)
+        printed = kube(settings, *read, "--ignore-not-found", capture=True)
         if printed:
             print(printed)
     image = kube(
@@ -571,7 +574,7 @@ def openshell_status(settings: Settings) -> None:
         f"statefulset/{settings.openshell_release}",
         "-o",
         "jsonpath={.spec.template.spec.containers[*].image}",
-        check=False,
+        "--ignore-not-found",
         capture=True,
     )
     if image:
@@ -580,8 +583,8 @@ def openshell_status(settings: Settings) -> None:
     if helm is None:
         info("helm is not installed; skipping the chart and app version (install helm 3 with OCI support)")
         return
-    listing = run(_helm_argv(settings, helm, "list", "--namespace", namespace), capture=True, check=False)
-    if listing.returncode == 0 and listing.stdout.strip():
+    listing = run(_helm_argv(settings, helm, "list", "--namespace", namespace), capture=True)
+    if listing.stdout.strip():
         print(listing.stdout.strip())
 
 

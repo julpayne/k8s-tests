@@ -326,7 +326,7 @@ Every one is a flag and an environment variable; `k8s-tests --help` lists them a
 | `SKIP_BUILD` | *(empty)* | `images-all` pushes the images already in the engine's store |
 | `PATCH_CONTAINERD` | `1` | Enable the certs.d config path in place on a cluster created before `hack/kind/cluster.yaml` had it |
 | `ENGINE` | auto | The engine that owns the Kind cluster (podman when there is no cluster yet); set it to force one |
-| `TIMEOUT` | `300s` | Timeout for each readiness wait |
+| `TIMEOUT` | `300s` | Timeout for each readiness wait, for example `1m30s` |
 | `PYTEST_ARGS` | *(empty)* | Extra pytest arguments, e.g. `-m module`, `-m lmeval`, `-m adapters` or `-k evalhub` |
 | `REPORT_FILE` | `reports/report.html` | Report written by `k8s-tests test` (default and `--section all`) |
 | `ADAPTERS_REPORT_FILE` | `reports/adapters.html` | Report written by `--section adapters` |
@@ -577,7 +577,11 @@ Read this before recording anything from it:
   `networking` block that fights Calico (`disableDefaultCNI` not true, or a `podSubnet`
   other than `192.168.0.0/16`), or a config that does not parse, is refused before
   anything is created. A kindnet cluster cannot be switched after creation — `k8s-tests
-  down` first.
+  down` first. Before applying Calico, the harness checks the selected context's
+  API server and CA against the named Kind cluster. Aliases for the same cluster work.
+  If Calico is absent on an existing cluster, recovery requires a pending bootstrap
+  annotation on `kube-system` and no Ready nodes. Otherwise the harness refuses
+  to install a second CNI.
   `cluster` warns loudly when no policy-enforcing CNI (Calico or Cilium) is found; with
   `CNI=calico`, verify enforcement with a curl probe pod before trusting it. With kindnet,
   record functional results only, never isolation results.
