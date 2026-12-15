@@ -335,6 +335,63 @@ def read_module(dynamic_client: DynamicClient, api_version: str) -> dict[str, An
     return module
 
 
+def patch_module(
+    dynamic_client: DynamicClient,
+    api_version: str,
+    body: dict[str, Any],
+) -> dict[str, Any]:
+    """Merge-patch the module resource and return the patched object.
+
+    The module fixture leaves a resource it did not create untouched, because a
+    platform-managed spec is not the harness's to rewrite. A check that needs a
+    different spec for the duration of one assertion patches with this and
+    restores exactly what it changed in teardown.
+    """
+    resource = _module_resource(dynamic_client, api_version)
+    LOGGER.info("merge-patching %s/%s", MODULE_API_GROUP, MODULE_CR_NAME)
+    return resource.patch(
+        name=MODULE_CR_NAME,
+        body=body,
+        content_type="application/merge-patch+json",
+    ).to_dict()
+
+
+def poke_module(dynamic_client: DynamicClient, api_version: str, annotation: str, value: str | None) -> None:
+    """Bump a metadata annotation to enqueue a module reconcile without touching the spec.
+
+    The module operator watches its custom resource, so any change requeues a
+    reconcile; an annotation is the smallest change that cannot affect the
+    rendered stack. Health is evaluated during reconciliation and the operator
+    does not watch operand instances, so a check that changes operand state
+    forces this to see the new health picture now instead of waiting for the
+    periodic requeue. A `None` value removes the annotation again.
+    """
+    patch_module(dynamic_client, api_version, {"metadata": {"annotations": {annotation: value}}})
+
+
+def wait_for_module_reconciled(
+    dynamic_client: DynamicClient,
+    api_version: str,
+    timeout: int = DEFAULT_WAIT_TIMEOUT,
+) -> dict[str, Any]:
+    """Poll the module resource until status.observedGeneration catches up with the spec."""
+    deadline = time.monotonic() + timeout
+    while True:
+        module = read_module(dynamic_client=dynamic_client, api_version=api_version)
+        generation = (module.get("metadata") or {}).get("generation")
+        observed_generation = (module.get("status") or {}).get("observedGeneration")
+        if observed_generation == generation:
+            LOGGER.info("%s/%s reconciled generation %s", MODULE_KIND, MODULE_CR_NAME, generation)
+            return module
+        if time.monotonic() >= deadline:
+            pytest.fail(
+                f"{MODULE_KIND}/{MODULE_CR_NAME} did not reconcile generation {generation} within {timeout}s; "
+                f"conditions: {describe_module_conditions(module)}",
+                pytrace=False,
+            )
+        time.sleep(WAIT_INTERVAL)
+
+
 def module_conditions(module: dict[str, Any]) -> dict[str, dict[str, Any]]:
     """Map the module resource's status conditions by type."""
     status = module.get("status") or {}
@@ -383,14 +440,24 @@ def wait_for_module_condition(
     api_version: str,
     condition_type: str,
     status: str = "True",
+    message_contains: tuple[str, ...] = (),
     timeout: int = DEFAULT_WAIT_TIMEOUT,
 ) -> dict[str, Any]:
-    """Poll the module resource until `condition_type` reports `status`."""
+    """Poll the module resource until `condition_type` reports `status`.
+
+    `message_contains` narrows the wait to a condition whose message names every
+    given substring, under the same deadline. Without it the poll accepts any
+    condition reporting `status`, including one an earlier reconcile left behind,
+    so a check that just caused the condition to flip can read the stale message
+    and fail on an assertion the cluster had not caught up with yet.
+    """
     deadline = time.monotonic() + timeout
     observed: dict[str, Any] = {}
     while True:
         observed = read_module(dynamic_client=dynamic_client, api_version=api_version)
-        if module_condition(observed, condition_type) == status:
+        condition = module_conditions(observed).get(condition_type) or {}
+        message = condition.get("message") or ""
+        if condition.get("status") == status and all(part in message for part in message_contains):
             LOGGER.info("%s/%s %s=%s", MODULE_KIND, MODULE_CR_NAME, condition_type, status)
             return observed
         if time.monotonic() >= deadline:
@@ -404,9 +471,10 @@ def wait_for_module_condition(
             describe_module_conditions(observed),
         )
         time.sleep(WAIT_INTERVAL)
+    missing = "" if not message_contains else f" naming {' and '.join(message_contains)}"
     pytest.fail(
-        f"{MODULE_KIND}/{MODULE_CR_NAME} did not report {condition_type}={status} within {timeout}s; "
-        f"conditions: {describe_module_conditions(observed)}",
+        f"{MODULE_KIND}/{MODULE_CR_NAME} did not report {condition_type}={status}{missing} "
+        f"within {timeout}s; conditions: {describe_module_conditions(observed)}",
         pytrace=False,
     )
 
