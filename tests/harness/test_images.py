@@ -285,10 +285,13 @@ def test_images_all_skips_registry_fill_when_the_layout_stages_nothing(capsys):
 
 def test_images_all_skips_registry_fill_when_the_template_lacks_the_key(capsys):
     """ADAPTERS=all must not auto-fill pyrit when the operator template has no key yet."""
-    settings = Settings(adapters="pyrit", registry_port="5005", tag="dev")
+    # The modular layout, or the single-layout guard above the key check trips first
+    # and this branch never runs - while the asserted warning prefix still matches,
+    # so a passing test would not prove the key check was reached.
+    settings = Settings(adapters="pyrit", registry_port="5005", tag="dev", operator_arch="modular")
     filled = images.settings_with_adapter_registry_refs(settings, template_keys=set())
     assert filled.pyrit_img == ""
-    assert "skipping registry fill for pyrit" in capsys.readouterr().err
+    assert "module template has no evalhub-provider-pyrit-image" in capsys.readouterr().err
 
 
 def test_registry_pipeline_stages_pyrit_into_the_module_builder(monkeypatch):
