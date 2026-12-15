@@ -68,8 +68,8 @@ from utilities.evalhub import (
     read_evalhub,
     submit_job,
     wait_for_container_env,
+    wait_for_container_env_entry,
     wait_for_job,
-    wait_for_rollout,
 )
 from utilities.model import ModelEndpoint
 from utilities.portforward import allocate_local_ports, port_forward, release_local_ports
@@ -283,9 +283,18 @@ def job_network_policy_disabled(
         )
         if original is not None and original.get("valueFrom") is not None:
             # A valueFrom entry resolves at runtime, so no literal value can be
-            # waited for; the rollout completing with the restored template is
-            # the observable.
-            wait_for_rollout(apps_client, EVALHUB_NAME, evalhub_instance_namespace)
+            # waited for. Waiting for the rollout alone is not enough either: it
+            # can complete for the generation the disable ran under before the
+            # operator applies the restored entry, so wait until the rolled-out
+            # template carries the whole original entry.
+            wait_for_container_env_entry(
+                apps_client,
+                api_client,
+                EVALHUB_NAME,
+                evalhub_instance_namespace,
+                EVALHUB_CONTAINER_NAME,
+                original,
+            )
         else:
             wait_for_container_env(
                 apps_client,
