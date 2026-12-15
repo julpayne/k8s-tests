@@ -167,9 +167,13 @@ def port_forward(
         stop.set()
         if supervisor is not None:
             # The supervisor may be mid-relaunch, and cleaning up a process it is
-            # about to replace would leak the replacement: joining first means the
-            # process terminated below is the last one it started.
-            supervisor.join(timeout=10)
+            # about to replace would leak the replacement. Joining without a
+            # timeout guarantees cleanup cannot select the old process while a
+            # replacement can still be launched: every wait the supervisor takes
+            # is bounded (~1.5s) and re-checks `stop`, so it exits within a couple
+            # of seconds of `stop` being set; a bounded join that timed out would
+            # reintroduce exactly the leak it is here to prevent.
+            supervisor.join()
         process = current["process"]
         process.terminate()
         with contextlib.suppress(subprocess.TimeoutExpired):
