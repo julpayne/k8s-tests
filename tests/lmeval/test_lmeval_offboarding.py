@@ -5,7 +5,9 @@ adapter and removes the domain that served it: the `LMEvalJob` CRD, the componen
 Kustomize tree and the cluster-scoped RBAC it contributed, the `lmeval-tasks` ConfigMap,
 and the driver image. 3.6 and earlier still serve all of it, so every row here is gated
 by release rather than by what the cluster happens to have: on 3.7 a CRD that is still
-installed is a failure, not a reason to skip.
+installed is a failure, not a reason to skip. A run that declares no release cannot pick
+a side, so the module skips with a pointer to `--release` instead of failing whichever
+cluster it meets.
 
 The `lmes` service token is the edge worth naming. The module resource keeps accepting
 `spec.enabledServices.lmes`, because an operand rollout that still passes the previous
@@ -37,7 +39,7 @@ from kubernetes.client.exceptions import ApiException
 from utilities import lmeval
 from utilities.kube import read_deployment
 from utilities.nemo import NEMO_NAME, create_nemo
-from utilities.release import release
+from utilities.release import RELEASE_OPTION, RELEASE_VAR, declared_release, release
 from utilities.trustyai import (
     WORKLOAD_OPERATOR_DEPLOYMENT,
     crd_exists,
@@ -54,6 +56,25 @@ from utilities.trustyai import (
 LOGGER = logging.getLogger(__name__)
 
 pytestmark = [pytest.mark.lmeval, pytest.mark.usefixtures("trustyai_module")]
+
+
+@pytest.fixture(autouse=True)
+def requires_declared_release() -> None:
+    """Every check here is a release boundary, so the run has to name a release.
+
+    An undeclared run is the harness's default and applies to everything, which
+    for this module means conflicting expectations: on a cluster that still
+    serves LMEvalJob the offboarded-release checks fail, and on one that
+    offboarded it the legacy reverse check does. Declining to guess which side
+    the cluster is on is the point: the checks compare the cluster against a
+    declared release, so without one they skip and name the flag instead of
+    failing a healthy install either way.
+    """
+    if declared_release() is None:
+        pytest.skip(
+            f"the offboarding checks are release boundaries; pass {RELEASE_OPTION} (or set {RELEASE_VAR}) to run them"
+        )
+
 
 # The release that stops serving LMEvalJob, and the last train that serves it: the
 # reverse checks below run on every 3.6 patch release and stop at 3.7, where the
