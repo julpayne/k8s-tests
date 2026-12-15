@@ -209,13 +209,30 @@ def test_a_cluster_with_no_default_storageclass_is_warned(monkeypatch, capsys):
     assert "no StorageClass is marked default" in capsys.readouterr().err
 
 
-def pod_list(stdout: str, *, returncode: int = 0, stderr: str = ""):
-    """A `kube_result` stand-in for reading the kube-system pod list."""
+def cni_listings(
+    pods_result: tuple[int, str, str],
+    daemonsets_result: tuple[int, str, str],
+):
+    """A `kube_result` stand-in answering the pod and DaemonSet listings separately.
+
+    Each listing is given as a `(returncode, stdout, stderr)` triple, because the two
+    listings fail independently and the harness has to tell them apart.
+    """
 
     def fake_kube_result(settings, *args, **kwargs):
+        returncode, stdout, stderr = daemonsets_result if "daemonsets" in args else pods_result
         return subprocess.CompletedProcess(["kubectl"], returncode, stdout, stderr)
 
     return fake_kube_result
+
+
+def pod_list(stdout: str, *, returncode: int = 0, stderr: str = ""):
+    """A `kube_result` stand-in for reading the kube-system pod list.
+
+    The DaemonSet listing comes back empty and successful unless a test asks for
+    otherwise with `cni_listings`.
+    """
+    return cni_listings((returncode, stdout, stderr), (0, "", ""))
 
 
 def test_kindnet_warns_loudly_that_isolation_is_not_real(monkeypatch, capsys):
@@ -300,6 +317,73 @@ def test_calico_is_applied_with_a_rollout_wait_on_a_fresh_cluster(monkeypatch):
     assert CALICO_MANIFEST in apply
     rollout = next(call for call in calls if "rollout" in call)
     assert "daemonset/calico-node" in rollout
+
+
+def test_a_kindnet_daemonset_without_pods_still_blocks_the_switch(monkeypatch):
+    monkeypatch.setattr(cluster, "kube_result", cni_listings((0, "", ""), (0, "daemonset.apps/kindnet\n", "")))
+    with pytest.raises(HarnessError, match="cannot switch CNI"):
+        cluster.ensure_calico(Settings(cni="calico"), created=False)
+
+
+def test_a_cilium_daemonset_without_pods_still_blocks_the_switch(monkeypatch):
+    monkeypatch.setattr(cluster, "kube_result", cni_listings((0, "", ""), (0, "daemonset.apps/cilium\n", "")))
+    with pytest.raises(HarnessError, match="cannot switch CNI"):
+        cluster.ensure_calico(Settings(cni="calico"), created=False)
+
+
+def test_kindnet_and_calico_daemonsets_without_pods_are_refused(monkeypatch):
+    monkeypatch.setattr(
+        cluster,
+        "kube_result",
+        cni_listings((0, "", ""), (0, "daemonset.apps/kindnet\ndaemonset.apps/calico-node\n", "")),
+    )
+    with pytest.raises(HarnessError, match="both"):
+        cluster.ensure_calico(Settings(cni="calico"), created=False)
+
+
+def test_a_calico_daemonset_without_pods_resumes_the_install(monkeypatch):
+    calls: list[tuple[object, ...]] = []
+    monkeypatch.setattr(cluster, "kube_result", cni_listings((0, "", ""), (0, "daemonset.apps/calico-node\n", "")))
+    monkeypatch.setattr(cluster, "kube", lambda settings, *args, **kwargs: calls.append(args) or "")
+    cluster.ensure_calico(Settings(cni="calico"), created=False)
+    apply = next(call for call in calls if "apply" in call)
+    assert CALICO_MANIFEST in apply
+
+
+def test_recovery_proceeds_when_both_listings_confirm_no_cni(monkeypatch):
+    calls: list[tuple[object, ...]] = []
+    monkeypatch.setattr(
+        cluster,
+        "kube_result",
+        cni_listings((0, "pod/coredns-12345\n", ""), (0, "daemonset.apps/kube-proxy\n", "")),
+    )
+    monkeypatch.setattr(cluster, "kube", lambda settings, *args, **kwargs: calls.append(args) or "")
+    cluster.ensure_calico(Settings(cni="calico"), created=False)
+    apply = next(call for call in calls if "apply" in call)
+    assert CALICO_MANIFEST in apply
+
+
+def test_a_failed_daemonset_listing_stops_calico_before_anything_is_applied(monkeypatch):
+    applied: list[tuple[object, ...]] = []
+    monkeypatch.setattr(cluster, "kube", lambda settings, *args, **kwargs: applied.append(args) or "")
+    monkeypatch.setattr(cluster, "kube_result", cni_listings((0, "", ""), (1, "", "connection refused")))
+    with pytest.raises(HarnessError, match="cannot read the kube-system daemonsets.*connection refused"):
+        cluster.ensure_calico(Settings(cni="calico"), created=False)
+    assert applied == []
+
+
+def test_a_failed_daemonset_listing_warns_that_enforcement_is_unknown(monkeypatch, capsys):
+    monkeypatch.setattr(cluster, "kube_result", cni_listings((0, "", ""), (1, "", "connection refused")))
+    cluster.warn_on_policy_cni(Settings())
+    err = capsys.readouterr().err
+    assert "cannot verify whether the cluster enforces NetworkPolicy" in err
+    assert "connection refused" in err
+
+
+def test_a_calico_daemonset_without_pods_does_not_warn(monkeypatch, capsys):
+    monkeypatch.setattr(cluster, "kube_result", cni_listings((0, "", ""), (0, "daemonset.apps/calico-node\n", "")))
+    cluster.warn_on_policy_cni(Settings())
+    assert capsys.readouterr().err == ""
 
 
 def test_uninstall_removes_only_the_helm_release(monkeypatch, capsys):

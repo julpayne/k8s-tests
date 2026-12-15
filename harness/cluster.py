@@ -29,7 +29,7 @@ KIND_CALICO_POOL = "192.168.0.0/16"
 # the same CNI every time.
 CALICO_MANIFEST = "https://raw.githubusercontent.com/projectcalico/calico/v3.29.1/manifests/calico.yaml"
 
-# What pods in kube-system prove the cluster can enforce a NetworkPolicy. Kind's
+# What pods or DaemonSets in kube-system prove the cluster can enforce a NetworkPolicy. Kind's
 # kindnet is not on this list: it accepts NetworkPolicy objects and ignores them.
 POLICY_CNI_MARKERS = ("calico-node", "cilium")
 
@@ -167,10 +167,39 @@ def _kube_system_pods(settings: Settings) -> str:
     return (result.stdout or "").strip()
 
 
+def _kube_system_daemonsets(settings: Settings) -> str:
+    """The names of the DaemonSets in kube-system.
+
+    The persistent half of the CNI evidence: a CNI whose pods are deleted, pending, or
+    never scheduled on a node that is not Ready still exists as a DaemonSet - Kind
+    creates kindnet as one, and the pinned Calico manifest creates calico-node as one.
+    A listing that fails is an error, not an empty list, for the same reason the pod
+    listing is.
+    """
+    result = kube_result(settings, "-n", "kube-system", "get", "daemonsets", "-o", "name")
+    if result.returncode != 0:
+        detail = ((result.stderr or "") or (result.stdout or "")).strip()
+        message = "cannot read the kube-system daemonsets to pick a CNI"
+        raise HarnessError(f"{message}: {detail}" if detail else message)
+    return (result.stdout or "").strip()
+
+
+def _cni_evidence(settings: Settings) -> str:
+    """Pod and DaemonSet names in kube-system: which CNI a cluster carries, if any.
+
+    Either lookup failing raises rather than reporting an empty cluster: without both
+    halves there is no way to tell an interrupted bootstrap from a CNI whose pods are
+    gone, and guessing "no CNI" is how a second CNI lands on an existing cluster.
+    Only when both listings succeed and show no CNI evidence is a cluster treated as
+    having no CNI installed.
+    """
+    return f"{_kube_system_pods(settings)}\n{_kube_system_daemonsets(settings)}"
+
+
 def policy_enforced(settings: Settings) -> bool:
-    """Whether a policy-enforcing CNI (Calico or Cilium) runs in this cluster."""
-    pods = _kube_system_pods(settings)
-    return any(marker in pods for marker in POLICY_CNI_MARKERS)
+    """Whether a policy-enforcing CNI (Calico or Cilium) is present in this cluster."""
+    evidence = _cni_evidence(settings)
+    return any(marker in evidence for marker in POLICY_CNI_MARKERS)
 
 
 def warn_on_policy_cni(settings: Settings) -> None:
@@ -270,15 +299,16 @@ def ensure_calico(settings: Settings, created: bool) -> None:
     existing cluster already running a non-Calico policy CNI (Cilium), or one carrying
     both kindnet and Calico, is stopped the same way: a calico-node rollout beside
     either would still leave the other CNI as the network, so its readiness cannot be
-    reported as Calico taking over. A cluster with no CNI at all - a Calico bootstrap
-    interrupted before the manifest was applied - resumes the bootstrap instead of
-    being refused. A kube-system listing that fails is an error, not an empty list.
+    reported as Calico taking over. A cluster whose pod and DaemonSet listings both
+    come back with no CNI evidence - a Calico bootstrap interrupted before the manifest
+    was applied - resumes the bootstrap instead of being refused. A kube-system listing
+    that fails is an error, not an empty list.
     """
     if not created:
-        pods = _kube_system_pods(settings)
-        kindnet = "kindnet" in pods
-        calico = "calico-node" in pods
-        other = [marker for marker in POLICY_CNI_MARKERS if marker != "calico-node" and marker in pods]
+        evidence = _cni_evidence(settings)
+        kindnet = "kindnet" in evidence
+        calico = "calico-node" in evidence
+        other = [marker for marker in POLICY_CNI_MARKERS if marker != "calico-node" and marker in evidence]
         if other:
             raise HarnessError(
                 f"CNI=calico was requested but Kind cluster {settings.kind_cluster} already exists with "
@@ -297,9 +327,10 @@ def ensure_calico(settings: Settings, created: bool) -> None:
                 "created without it; a Kind cluster cannot switch CNI after creation. "
                 "Run 'k8s-tests down' and create it again with CNI=calico."
             )
-        # No CNI at all: a Calico bootstrap interrupted before the manifest was
-        # applied. Applying it now is what the fresh-create path does next. A
-        # Calico-only cluster re-applies the manifest and re-checks the rollout.
+        # No CNI at all, as far as the pod and DaemonSet listings can tell: a
+        # Calico bootstrap interrupted before the manifest was applied. Applying it
+        # now is what the fresh-create path does next. A Calico-only cluster
+        # re-applies the manifest and re-checks the rollout.
     info(f"applying the pinned Calico manifest ({CALICO_MANIFEST})")
     kube(settings, "apply", "-f", CALICO_MANIFEST)
     info("waiting for the Calico node rollout")
