@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import http.server
 import subprocess
+import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -713,3 +716,111 @@ def test_default_cni_disabled_reads_only_the_effective_config():
     assert not cluster.default_cni_disabled({"networking": {"disableDefaultCNI": False}})
     assert not cluster.default_cni_disabled({"networking": "yes"})
     assert not cluster.default_cni_disabled({})
+
+
+# --- The health poll is bounded by its deadline ---
+
+
+class _FakeClock:
+    """A monotonic/sleep stand-in so the poll's timing is tested without waiting."""
+
+    def __init__(self, start: float = 1000.0):
+        self.now = start
+        self.slept: list[float] = []
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.slept.append(seconds)
+        self.now += seconds
+
+
+def test_the_poll_begins_no_probe_when_the_deadline_has_already_passed(monkeypatch):
+    def explode(*args, **kwargs):
+        raise AssertionError("no probe may begin after the deadline")
+
+    monkeypatch.setattr(openshell, "_get", explode)
+    with pytest.raises(HarnessError, match="did not answer"):
+        openshell.poll_gateway_health("http://gateway", 0)
+
+
+def test_readyz_is_not_probed_after_the_deadline_expires_mid_round(monkeypatch):
+    clock = _FakeClock()
+    monkeypatch.setattr(openshell, "time", clock)
+
+    def fake_get(url, deadline):
+        if url.endswith("/healthz"):
+            clock.now += 10  # the health probe used up the whole budget
+            return (200, "{}")
+        raise AssertionError("readyz must not begin after the deadline")
+
+    monkeypatch.setattr(openshell, "_get", fake_get)
+    with pytest.raises(HarnessError, match="did not answer"):
+        openshell.poll_gateway_health("http://gateway", 5)
+
+
+def test_the_sleep_uses_only_the_time_left_before_the_deadline(monkeypatch):
+    clock = _FakeClock()
+    monkeypatch.setattr(openshell, "time", clock)
+
+    def fake_get(url, deadline):
+        clock.now += 1.4
+        return None
+
+    monkeypatch.setattr(openshell, "_get", fake_get)
+
+    with pytest.raises(HarnessError, match="did not answer"):
+        openshell.poll_gateway_health("http://gateway", 4)
+    assert clock.slept == [pytest.approx(4 - 2 * 1.4)]
+
+
+def test_the_poll_sleeps_two_seconds_while_the_budget_allows(monkeypatch):
+    clock = _FakeClock()
+    monkeypatch.setattr(openshell, "time", clock)
+    monkeypatch.setattr(openshell, "_get", lambda url, deadline: None)
+
+    with pytest.raises(HarnessError, match="did not answer"):
+        openshell.poll_gateway_health("http://gateway", 10)
+    assert clock.slept
+    assert all(seconds == 2 for seconds in clock.slept)
+
+
+def test_the_poll_returns_both_bodies_when_both_answer_200(monkeypatch):
+    monkeypatch.setattr(openshell, "_get", lambda url, deadline: (200, '{"version": "0.1.12"}'))
+    bodies = openshell.poll_gateway_health("http://gateway", 5)
+    assert bodies == {"healthz": '{"version": "0.1.12"}', "readyz": '{"version": "0.1.12"}'}
+
+
+def test_get_returns_nothing_when_the_deadline_has_already_passed():
+    assert openshell._get("http://127.0.0.1:1/healthz", time.monotonic() - 1) is None
+
+
+def test_a_dribbling_gateway_cannot_stretch_the_read_past_the_deadline():
+    """Every socket read succeeds, so a socket timeout alone never trips; only the deadline bounds the read."""
+
+    class Dribble(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Length", "64")
+            self.end_headers()
+            self.wfile.write(b"{")
+            self.wfile.flush()
+            time.sleep(2)
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), Dribble)
+    server.daemon_threads = True
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        started = time.monotonic()
+        result = openshell._get(f"http://127.0.0.1:{server.server_port}/readyz", started + 0.5)
+        elapsed = time.monotonic() - started
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert result is None
+    assert elapsed < 2

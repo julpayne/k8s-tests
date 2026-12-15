@@ -18,6 +18,7 @@ StatefulSet workload. Idempotent: re-running performs the upgrade and re-verifie
 
 from __future__ import annotations
 
+import http.client
 import json
 import re
 import shlex
@@ -134,13 +135,56 @@ def _reported_version(body: str) -> str | None:
     return found[0] if found else None
 
 
-def _get(url: str) -> tuple[int, str] | None:
+def _set_socket_timeout(response: http.client.HTTPResponse, timeout: float) -> None:
+    """Shrink the timeout of the socket under an open response to what is left.
+
+    A socket timeout bounds one read at a time, never the response as a whole,
+    so the read loop shrinks it to the remaining budget before every read. The
+    socket sits behind CPython's buffered reader; where it cannot be reached,
+    each read keeps the timeout the request started with, and the deadline
+    check between reads still stops the loop.
+    """
     try:
-        with urllib.request.urlopen(url, timeout=HTTP_TIMEOUT) as response:
-            return response.status, response.read().decode("utf-8", "replace")
+        response.fp.raw._sock.settimeout(timeout)  # CPython internals, best effort
+    except (AttributeError, OSError):
+        pass
+
+
+def _read_body(response: http.client.HTTPResponse, deadline: float) -> bytes:
+    """Read the body in small chunks, never past `deadline`.
+
+    `read1` performs at most one buffered raw read per call, so setting the
+    socket timeout to the remaining budget before each read bounds the whole
+    body read, not just each socket operation: a gateway that dribbles the
+    response cannot stretch the probe past the deadline the way an unbounded
+    `read()` could.
+    """
+    chunks: list[bytes] = []
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("the gateway did not finish its response before the deadline")
+        _set_socket_timeout(response, remaining)
+        chunk = response.read1(8192)
+        if not chunk:
+            return b"".join(chunks)
+        chunks.append(chunk)
+
+
+def _get(url: str, deadline: float) -> tuple[int, str] | None:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return None
+    try:
+        # Never more time than is left before the deadline; the per-attempt cap
+        # applies only when the budget allows it.
+        with urllib.request.urlopen(url, timeout=min(HTTP_TIMEOUT, remaining)) as response:
+            body = _read_body(response, deadline)
+        return response.status, body.decode("utf-8", "replace")
     except (urllib.error.URLError, OSError):
-        # Connection refused while the port-forward is not up yet, and a gateway
-        # answering without a 200: both are "not ready", not a crash.
+        # Connection refused while the port-forward is not up yet, a read that
+        # did not finish before the deadline, and a gateway answering without a
+        # 200: all are "not ready", not a crash.
         return None
 
 
@@ -148,11 +192,16 @@ def poll_gateway_health(base: str, seconds: int) -> dict[str, str]:
     """Poll /healthz and /readyz until both answer 200, or give up loudly."""
     deadline = time.monotonic() + seconds
     while time.monotonic() < deadline:
-        healthz = _get(f"{base}/healthz")
-        readyz = _get(f"{base}/readyz")
+        healthz = _get(f"{base}/healthz", deadline)
+        if time.monotonic() >= deadline:
+            # No /readyz probe begins after the deadline has passed.
+            break
+        readyz = _get(f"{base}/readyz", deadline)
         if healthz and readyz and healthz[0] == 200 and readyz[0] == 200:
             return {"healthz": healthz[1], "readyz": readyz[1]}
-        time.sleep(2)
+        remaining = deadline - time.monotonic()
+        if remaining > 0:
+            time.sleep(min(2, remaining))
     raise HarnessError(
         f"the OpenShell gateway at {base} did not answer /healthz and /readyz with 200 "
         "within the timeout; check the gateway pod logs"
