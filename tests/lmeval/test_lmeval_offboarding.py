@@ -283,7 +283,13 @@ def lmes_only_module(
     try:
         yield wait_for_module_reconciled(dynamic_client, api_version)
     finally:
-        patch_module(dynamic_client, api_version, {"spec": {"enabledServices": original_services}})
+        # A merge patch cannot remove a key, so the restore names every key the probe
+        # wrote - null deletes it - and lets the original values win. A field that was
+        # absent altogether is removed rather than left behind as an empty map.
+        restore = {key: original_services.get(key) for key in LMES_ONLY_SERVICES}
+        restore.update(original_services)
+        restored = None if "enabledServices" not in original_spec else restore
+        patch_module(dynamic_client, api_version, {"spec": {"enabledServices": restored}})
         patch_module(dynamic_client, api_version, {"metadata": {"annotations": {MODULE_POKE_ANNOTATION: None}}})
         wait_for_module_reconciled(dynamic_client, api_version)
 
