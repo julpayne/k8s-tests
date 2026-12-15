@@ -266,7 +266,13 @@ def lmes_only_module(
         pytest.skip("no TrustyAI module resource; the lmes-only selection needs the module operator")
     api_version = module_api_version(api_client)
     original = read_module(dynamic_client, api_version)
-    original_services = (original.get("spec") or {}).get("enabledServices") or {}
+    if (original.get("spec") or {}).get("mcpGuardrailsMode"):
+        pytest.skip(
+            "the module runs in mcpGuardrailsMode, which selects only NEMO_GUARDRAILS "
+            "regardless of enabledServices (reconciler.go effectiveEnabledServices)"
+        )
+    original_spec = original.get("spec") or {}
+    original_services = original_spec.get("enabledServices") or {}
     if original_services == LMES_ONLY_SERVICES:
         yield original
         return
