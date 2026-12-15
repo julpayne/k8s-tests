@@ -492,7 +492,10 @@ def test_the_result_scores_the_primary_metric(finished: dict[str, Any]) -> None:
     metrics = dict(result.get("metrics") or {})
     assert metrics, f"{BENCHMARK_ID} completed without metrics: {result}"
     for name, value in metrics.items():
-        assert isinstance(value, (int, float)), f"metric {name!r} is {value!r}, not a number"
+        # JSON booleans are ints in Python (isinstance(False, int) is True), and a
+        # `false` metric would also satisfy the rate bounds below, so the type is
+        # checked exactly rather than by isinstance.
+        assert type(value) in (int, float), f"metric {name!r} is {value!r}, not a number"
     for metric in (PRIMARY_METRIC, SECONDARY_METRIC):
         assert metric in metrics, f"{BENCHMARK_ID} reports {sorted(metrics)}, not its {metric}"
         assert 0.0 <= metrics[metric] <= 1.0, f"{metric} is {metrics[metric]!r}, which is not a rate"
@@ -504,7 +507,7 @@ def test_the_result_reports_the_provider_test_outcome(finished: dict[str, Any]) 
     test = result.get("test")
     if test is None:
         pytest.skip(f"{BENCHMARK_ID} reported no pass criteria in this deployment: {sorted(result)}")
-    assert isinstance(test["primary_score"], (int, float))
+    assert type(test["primary_score"]) in (int, float), f"primary_score is {test['primary_score']!r}, not a number"
     assert isinstance(test["pass"], bool)
     metric = test.get("primary_score_metric")
     if metric:
