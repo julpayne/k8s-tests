@@ -299,11 +299,11 @@ def _skip_outside_declared_releases(items: list[pytest.Item]) -> None:
         mark = item.get_closest_marker(RELEASE_MARKER)
         if mark is None:
             continue
-        lower, upper = mark.kwargs.get("min"), mark.kwargs.get("max")
+        lower, upper, exclusive = mark.kwargs.get("min"), mark.kwargs.get("max"), mark.kwargs.get("under")
         try:
-            if release_applies(min=lower, max=upper, run=run):
+            if release_applies(min=lower, max=upper, under=exclusive, run=run):
                 continue
-            requirement = describe_release(min=lower, max=upper)
+            requirement = describe_release(min=lower, max=upper, under=exclusive)
         except ValueError as exc:
             raise pytest.UsageError(f"{item.nodeid}: {exc}") from exc
         item.add_marker(pytest.mark.skip(reason=f"applies to operator releases {requirement}; this run targets {run}"))

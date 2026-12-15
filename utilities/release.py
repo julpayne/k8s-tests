@@ -8,9 +8,11 @@ release falls outside of:
     @release(min="3.6")
     def test_trustyai_module_crd_exists(...): ...
 
-Bounds are inclusive and compared component by component, with missing components
-treated as zero, so `max="3.6"` covers 3.6.0 but not 3.6.1 and a pre-release spelling
-such as `3.6-ea.2` is compared as `3.6`.
+Bounds are compared component by component, with missing components
+treated as zero, so a pre-release spelling such as `3.6-ea.2` is compared as
+`3.6`. `min` and `max` are inclusive, and `max="3.6"` therefore covers 3.6.0 but
+not 3.6.1: a check bound to a release *train* - everything before 3.7, patch
+releases included - declares `under="3.7"`, which is exclusive.
 
 The release comes from `--release` or the `OPERATOR_RELEASE` variable the harness
 exports. When neither names one no gate is applied: the checks run and the fixtures skip
@@ -66,35 +68,42 @@ def compare(left: str, right: str) -> int:
     return 0
 
 
-def applies(min: str | None = None, max: str | None = None, run: str | None = None) -> bool:
-    """Whether a check bounded by `min`/`max` applies to the `run` release.
+def applies(min: str | None = None, max: str | None = None, under: str | None = None, run: str | None = None) -> bool:
+    """Whether a check bounded by `min`/`max`/`under` applies to the `run` release.
 
-    An undeclared run applies to everything: without a release to compare against there
-    is nothing to gate on, and the fixtures decide from the cluster.
+    `under` is an exclusive upper bound, so `under="3.7"` admits every 3.6 patch
+    release; an undeclared run applies to everything: without a release to compare
+    against there is nothing to gate on, and the fixtures decide from the cluster.
     """
     if run is None:
         return True
     if min is not None and compare(run, min) < 0:
         return False
+    if under is not None and compare(run, under) >= 0:
+        return False
     return not (max is not None and compare(run, max) > 0)
 
 
-def describe(min: str | None = None, max: str | None = None) -> str:
+def describe(min: str | None = None, max: str | None = None, under: str | None = None) -> str:
     """Readable spelling of a declared range, for skip reasons and logs."""
+    if min is not None and under is not None:
+        return f"{min} to before {under}"
     if min is not None and max is not None:
         return f"{min} to {max}"
     if min is not None:
         return f"{min} and newer"
+    if under is not None:
+        return f"before {under}"
     if max is not None:
         return f"{max} and older"
     return "every release"
 
 
-def release(min: str | None = None, max: str | None = None) -> pytest.MarkDecorator:
-    """Mark a check as applying to the releases between `min` and `max`, both inclusive."""
-    if min is None and max is None:
-        raise ValueError("release() needs at least one of min or max")
-    return pytest.mark.release(min=min, max=max)
+def release(min: str | None = None, max: str | None = None, under: str | None = None) -> pytest.MarkDecorator:
+    """Mark a check as applying to the releases it declares, `min`/`max` inclusive and `under` exclusive."""
+    if min is None and max is None and under is None:
+        raise ValueError("release() needs at least one of min, max and under")
+    return pytest.mark.release(min=min, max=max, under=under)
 
 
 __all__ = [

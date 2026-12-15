@@ -55,9 +55,11 @@ LOGGER = logging.getLogger(__name__)
 
 pytestmark = [pytest.mark.lmeval, pytest.mark.usefixtures("trustyai_module")]
 
-# The release that stops serving LMEvalJob, and the last one that serves it.
+# The release that stops serving LMEvalJob, and the last train that serves it: the
+# reverse checks below run on every 3.6 patch release and stop at 3.7, where the
+# offboarded-release checks take over. An inclusive `max="3.6"` would stop at 3.6.0.
 OFFBOARDED_RELEASE = "3.7"
-LEGACY_MAX_RELEASE = "3.6"
+LEGACY_RELEASE = "3.6"
 
 # Cluster-scoped RBAC the removed component and the Kueue job manager contributed, from
 # config/components/{lmes,job-mgr}/rbac. Names rather than labels: these were rendered
@@ -194,7 +196,7 @@ def test_lmes_token_is_accepted_but_not_enabled(
     )
 
 
-@release(min="3.6", max=LEGACY_MAX_RELEASE)
+@release(min=LEGACY_RELEASE, under=OFFBOARDED_RELEASE)
 def test_lmes_token_names_a_controller(
     apps_client: client.AppsV1Api,
     namespace: str,
@@ -211,10 +213,10 @@ def test_lmes_token_names_a_controller(
     LOGGER.info("module enables %s; operator was told %s", services, enabled)
 
     assert "LMES" in enabled, (
-        f"{LEGACY_MAX_RELEASE} serves LMEvalJob, so its controller is enabled; the operator was told {enabled}"
+        f"{LEGACY_RELEASE} serves LMEvalJob, so its controller is enabled; the operator was told {enabled}"
     )
     assert crd_exists(api_client, lmeval.CRD_NAME), (
-        f"{lmeval.CRD_NAME} is not installed on {LEGACY_MAX_RELEASE}, which still serves the resource"
+        f"{lmeval.CRD_NAME} is not installed on {LEGACY_RELEASE}, which still serves the resource"
     )
 
 

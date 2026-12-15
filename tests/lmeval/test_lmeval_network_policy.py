@@ -33,10 +33,11 @@ LOGGER = logging.getLogger(__name__)
 pytestmark = [pytest.mark.lmeval, pytest.mark.usefixtures("trustyai_module")]
 
 # The release whose operator writes the NetworkPolicy that guards an LMEvalJob's Pod,
-# and the last release that serves the resource at all: 3.7 offboards it, so the
-# checks below skip there by release instead of failing on a CRD that is gone.
+# and the release that offboards the resource: 3.7 removes it, so the checks below
+# apply to every 3.6 patch release and stop at 3.7 - an inclusive `max="3.6"` would
+# stop at 3.6.0 and skip the 3.6 patch releases that still serve the resource.
 POLICY_MIN_VERSION = "3.6"
-LEGACY_MAX_VERSION = "3.6"
+OFFBOARDED_VERSION = "3.7"
 
 
 @dataclass(frozen=True)
@@ -94,7 +95,7 @@ def _policy(networking_client: client.NetworkingV1Api, evaluation: Evaluation) -
     return networking_client.read_namespaced_network_policy(name=evaluation.policy_name, namespace=evaluation.namespace)
 
 
-@release(min=POLICY_MIN_VERSION, max=LEGACY_MAX_VERSION)
+@release(min=POLICY_MIN_VERSION, under=OFFBOARDED_VERSION)
 def test_policy_guards_the_execution_pod(networking_client: client.NetworkingV1Api, evaluation: Evaluation) -> None:
     """The operator creates one policy, owned by the job, admitting no ingress and all egress."""
     policy = _policy(networking_client, evaluation)
@@ -115,7 +116,7 @@ def test_policy_guards_the_execution_pod(networking_client: client.NetworkingV1A
     )
 
 
-@release(min=POLICY_MIN_VERSION, max=LEGACY_MAX_VERSION)
+@release(min=POLICY_MIN_VERSION, under=OFFBOARDED_VERSION)
 def test_policy_selects_the_pods_identity(
     networking_client: client.NetworkingV1Api, core_client: client.CoreV1Api, evaluation: Evaluation
 ) -> None:
@@ -146,7 +147,7 @@ def test_policy_selects_the_pods_identity(
 
 
 @pytest.mark.parametrize("label", lmeval.POD_IDENTITY_LABELS)
-@release(min=POLICY_MIN_VERSION, max=LEGACY_MAX_VERSION)
+@release(min=POLICY_MIN_VERSION, under=OFFBOARDED_VERSION)
 def test_operator_restores_a_pod_identity_label(
     core_client: client.CoreV1Api, evaluation: Evaluation, label: str
 ) -> None:
@@ -157,7 +158,7 @@ def test_operator_restores_a_pod_identity_label(
     lmeval.wait_for_label(core_client, evaluation.namespace, evaluation.pod_name, label, expected)
 
 
-@release(min=POLICY_MIN_VERSION, max=LEGACY_MAX_VERSION)
+@release(min=POLICY_MIN_VERSION, under=OFFBOARDED_VERSION)
 def test_operator_repairs_policy_drift(networking_client: client.NetworkingV1Api, evaluation: Evaluation) -> None:
     """Editing the policy's rules is repaired, and annotations it does not own are kept."""
     policy = _policy(networking_client, evaluation)
@@ -176,7 +177,7 @@ def test_operator_repairs_policy_drift(networking_client: client.NetworkingV1Api
     )
 
 
-@release(min=POLICY_MIN_VERSION, max=LEGACY_MAX_VERSION)
+@release(min=POLICY_MIN_VERSION, under=OFFBOARDED_VERSION)
 def test_operator_recreates_a_deleted_policy(networking_client: client.NetworkingV1Api, evaluation: Evaluation) -> None:
     """Deleting the policy brings a new one, selected the same way, not the old one back."""
     deleted = _policy(networking_client, evaluation)
@@ -193,7 +194,7 @@ def test_operator_recreates_a_deleted_policy(networking_client: client.Networkin
     assert len(replacement.spec.egress or []) == 1, replacement.spec.egress
 
 
-@release(min=POLICY_MIN_VERSION, max=LEGACY_MAX_VERSION)
+@release(min=POLICY_MIN_VERSION, under=OFFBOARDED_VERSION)
 def test_retained_completed_job_is_still_repaired(
     custom_api: client.CustomObjectsApi, core_client: client.CoreV1Api, evaluation: Evaluation
 ) -> None:
