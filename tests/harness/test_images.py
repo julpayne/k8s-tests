@@ -258,7 +258,7 @@ def test_pyrit_without_a_related_image_is_staged():
 
 def test_images_all_fills_empty_adapter_refs_before_the_module_build():
     """Registry refs are staged into the module even when --pyrit-img was not named."""
-    settings = Settings(adapters="pyrit", registry_port="5005", tag="dev")
+    settings = Settings(adapters="pyrit", registry_port="5005", tag="dev", operator_arch="modular")
     filled = images.settings_with_adapter_registry_refs(settings)
     assert filled.pyrit_img == "localhost:5005/evalhub/community-pyrit:dev"
     assert builders.unmapped_adapter_overrides(filled) == [
@@ -269,9 +269,18 @@ def test_images_all_fills_empty_adapter_refs_before_the_module_build():
         adapters="pyrit",
         registry_port="5005",
         tag="dev",
+        operator_arch="modular",
         pyrit_img="localhost/evalhub/community-pyrit:dev",
     )
     assert images.settings_with_adapter_registry_refs(named).pyrit_img == named.pyrit_img
+
+
+def test_images_all_skips_registry_fill_when_the_layout_stages_nothing(capsys):
+    """A pre-module checkout has no template to stage into, so the fill leaves the pin."""
+    settings = Settings(adapters="pyrit", registry_port="5005", tag="dev", operator_arch="single")
+    filled = images.settings_with_adapter_registry_refs(settings)
+    assert filled.pyrit_img == ""
+    assert "stages no provider images" in capsys.readouterr().err
 
 
 def test_images_all_skips_registry_fill_when_the_template_lacks_the_key(capsys):
@@ -376,8 +385,24 @@ def test_the_load_path_builds_the_adapter_image_it_was_given(monkeypatch):
     built: list[tuple[str, str]] = []
     monkeypatch.setattr(images, "operator_pipeline", lambda settings: builders.ImagePipeline())
     monkeypatch.setattr(builders.ImageBuilder, "build", lambda self: built.append((self.adapter, self.reference)))
-    images.build_load_path_images(Settings(adapters="atif", atif_img="localhost/evalhub/community-atif:dev"))
+    settings = Settings(
+        adapters="atif",
+        operator_arch="modular",
+        atif_img="localhost/evalhub/community-atif:dev",
+    )
+    images.build_load_path_images(settings)
     assert built == [("atif", "localhost/evalhub/community-atif:dev")]
+
+
+def test_the_load_path_refuses_an_adapter_image_a_single_layout_cannot_stage():
+    """--atif-img on a pre-module checkout is refused before anything is built."""
+    settings = Settings(
+        adapters="atif",
+        operator_arch="single",
+        atif_img="localhost/evalhub/community-atif:dev",
+    )
+    with pytest.raises(HarnessError, match="stages no provider images"):
+        images.build_load_path_images(settings)
 
 
 def test_the_load_path_builds_no_adapter_it_was_not_given(monkeypatch):
