@@ -157,11 +157,19 @@ def port_forward(
                     time.sleep(0.5)
 
     if reconnect:
-        threading.Thread(target=supervise, daemon=True, name=f"port-forward-{local_port}").start()
+        supervisor = threading.Thread(target=supervise, daemon=True, name=f"port-forward-{local_port}")
+        supervisor.start()
+    else:
+        supervisor = None
     try:
         yield f"{scheme}://127.0.0.1:{local_port}"
     finally:
         stop.set()
+        if supervisor is not None:
+            # The supervisor may be mid-relaunch, and cleaning up a process it is
+            # about to replace would leak the replacement: joining first means the
+            # process terminated below is the last one it started.
+            supervisor.join(timeout=10)
         process = current["process"]
         process.terminate()
         with contextlib.suppress(subprocess.TimeoutExpired):
