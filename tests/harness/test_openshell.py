@@ -173,6 +173,48 @@ def test_an_unreadable_body_is_refused():
         openshell.check_reported_version({"readyz": "nope"}, "0.1.12")
 
 
+def test_unrelated_version_named_fields_do_not_fail_a_correct_install():
+    body = (
+        '{"version": "0.1.12", "goVersion": "go1.22.5", "kubernetesVersion": "v1.29.0", '
+        '"sdkVersion": "1.4.0", "apiVersion": "v1", "gitVersion": "v1.29.0", '
+        '"helmVersion": "v3.14.0", "release": "0.1.12"}'
+    )
+    assert openshell.check_reported_version({"readyz": body}, "0.1.12") == "0.1.12"
+
+
+def test_a_kubernetes_style_server_version_block_is_not_the_gateways_version():
+    body = '{"serverVersion": {"gitVersion": "v1.29.0", "platform": "linux/amd64"}, "version": "0.1.12"}'
+    assert openshell.check_reported_version({"readyz": body}, "0.1.12") == "0.1.12"
+
+
+def test_only_unrelated_version_named_fields_reports_nothing():
+    body = '{"goVersion": "go1.22.5", "kubernetesVersion": "v1.29.0"}'
+    with pytest.raises(HarnessError, match="could not find a version"):
+        openshell.check_reported_version({"readyz": body}, "0.1.12")
+
+
+def test_a_version_key_whose_value_is_not_a_version_token_reports_nothing():
+    with pytest.raises(HarnessError, match="could not find a version"):
+        openshell.check_reported_version({"readyz": '{"version": "latest"}'}, "0.1.12")
+
+
+def test_the_version_key_is_matched_regardless_of_case():
+    assert openshell.check_reported_version({"readyz": '{"Version": "0.1.12"}'}, "0.1.12") == "0.1.12"
+
+
+def test_build_metadata_does_not_read_as_drift():
+    body = '{"version": "0.1.12+build.5"}'
+    assert openshell.check_reported_version({"readyz": body}, "0.1.12") == "0.1.12+build.5"
+    assert openshell.check_reported_version({"readyz": body}, "v0.1.12") == "0.1.12+build.5"
+    versioned = '{"version": "v0.1.12+deadbeef"}'
+    assert openshell.check_reported_version({"readyz": versioned}, "0.1.12") == "v0.1.12+deadbeef"
+
+
+def test_a_prerelease_with_build_metadata_is_still_refused():
+    with pytest.raises(HarnessError, match="reports version 0.1.12-rc1"):
+        openshell.check_reported_version({"readyz": '{"version": "0.1.12-rc1+build.5"}'}, "0.1.12")
+
+
 def _version_result(git_version: str):
     def fake_run(command, **kwargs):
         argv = [str(part) for part in command]

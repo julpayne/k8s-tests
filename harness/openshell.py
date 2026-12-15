@@ -114,12 +114,31 @@ def require_default_storage_class(settings: Settings) -> None:
         )
 
 
+_VERSION_TOKEN = r"[vV]?\d+\.\d+\.\d+(?:[-+][\w.+-]+)?"
+_VERSION_TOKEN_RE = re.compile(rf"(?<![\w.+-]){_VERSION_TOKEN}(?![\w.+-])")
+_FULL_VERSION_TOKEN_RE = re.compile(_VERSION_TOKEN)
+
+
+def _normalized_key(key: str) -> str:
+    """A JSON key reduced to its letters and digits, so `version`, `Version` and ` version ` all read as one."""
+    return re.sub(r"[^a-z0-9]", "", key.lower())
+
+
 def _reported_versions(body: str) -> list[str]:
-    """Read structured version fields or complete version tokens in plain text."""
+    """Read the gateway's own version fields, or complete version tokens in plain text.
+
+    A structured body reports the gateway's version under a `version` key — any nesting
+    depth, any case — whose value is a complete version token. Fields that merely
+    contain "version" in their name belong to something else: `goVersion` and
+    `sdkVersion` to the toolchain, `kubernetesVersion` and a `serverVersion`/`gitVersion`
+    block to the API server, `apiVersion` to the API machinery. They are never read as
+    the gateway's version, and a value that is not a complete version token is not one
+    either. Plain text has no keys, so every complete version token in it is reported.
+    """
     try:
         data = json.loads(body)
     except ValueError:
-        return re.findall(r"(?<![\w.+-])[vV]?\d+\.\d+\.\d+(?:[-+][\w.+-]+)?(?![\w.+-])", body)
+        return _VERSION_TOKEN_RE.findall(body)
     found: list[str] = []
 
     def walk(node: object) -> None:
@@ -128,7 +147,11 @@ def _reported_versions(body: str) -> list[str]:
                 walk(item)
         elif isinstance(node, dict):
             for key, value in node.items():
-                if isinstance(value, str) and "version" in key.lower():
+                if (
+                    isinstance(value, str)
+                    and _normalized_key(key) == "version"
+                    and _FULL_VERSION_TOKEN_RE.fullmatch(value)
+                ):
                     found.append(value)
                 else:
                     walk(value)
@@ -352,13 +375,19 @@ def check_reported_version(bodies: dict[str, str], expected: str) -> str:
 
     Any endpoint reporting a version other than the one the chart pins is an
     error, not a warning: installing v0.1.12 and getting something else is exactly
-    the drift the pin exists to catch.
+    the drift the pin exists to catch. Build metadata (`+…`) does not change what
+    release a build is, so it is ignored when comparing; a prerelease is not.
     """
+
+    def comparable(version: str) -> str:
+        return version.split("+", 1)[0]
+
     pin = re.sub(r"^[vV]", "", expected)
+    expected_versions = {comparable(pin), f"v{comparable(pin)}", f"V{comparable(pin)}"}
     reported = None
     for name in ("readyz", "healthz"):
         for version in _reported_versions(bodies.get(name, "")):
-            if version not in (pin, f"v{pin}", f"V{pin}"):
+            if comparable(version) not in expected_versions:
                 raise HarnessError(
                     f"the OpenShell gateway reports version {version} on /{name}, expected {expected} "
                     "(OPENSHELL_CHART_VERSION pins what is installed)"
