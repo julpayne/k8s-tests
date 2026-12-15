@@ -584,12 +584,16 @@ def system_provider_shipped(core_client: client.CoreV1Api, operator_namespace: s
     return bool(config_maps)
 
 
-def provider_image(core_client: client.CoreV1Api, namespace: str, provider: str) -> tuple[str, str]:
+def provider_image(
+    core_client: client.CoreV1Api, namespace: str, provider: str, key: str | None = None
+) -> tuple[str, str]:
     """The image the named provider's ConfigMap gives its adapter, and the ConfigMap.
 
     The image is read from the provider YAML the operator ships, and the check fails here
     rather than later when the provider is missing or the config changed shape: both are
-    what the image assertion is about.
+    what the image assertion is about. `key` overrides the data entry's name for the
+    providers whose label and key spell the id differently - lm_evaluation_harness is
+    labelled `lm-evaluation-harness` but keyed `lm_evaluation_harness.yaml`.
     """
     config_maps = core_client.list_namespaced_config_map(
         namespace=namespace, label_selector=f"{EVALHUB_PROVIDER_LABEL}={provider}"
@@ -601,7 +605,7 @@ def provider_image(core_client: client.CoreV1Api, namespace: str, provider: str)
             pytrace=False,
         )
     config_map = config_maps[0]
-    config = (config_map.data or {}).get(f"{provider}.yaml", "")
+    config = (config_map.data or {}).get(key or f"{provider}.yaml", "")
     in_runtime = False
     for line in config.splitlines():
         stripped = line.strip()

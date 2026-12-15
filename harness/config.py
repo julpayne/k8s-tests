@@ -58,6 +58,7 @@ IMAGE_RECORD_VARS = (
     "ATIF_IMG",
     "MTEB_IMG",
     "PYRIT_IMG",
+    "LM_EVAL_IMG",
 )
 
 # Header `deploy` writes once the stack running the recorded images is up;
@@ -221,6 +222,15 @@ SETTINGS: tuple[Setting, ...] = (
         help="lm_evaluation_harness adapter image; empty keeps the operator's pin",
     ),
     Setting(
+        field="lm_eval_img",
+        envvar="LM_EVAL_IMG",
+        default="",
+        help=(
+            "contrib lm-eval adapter image the adapters-lmeval section runs as the lm_evaluation_harness "
+            "provider; empty keeps the operator's pin and the section skips"
+        ),
+    ),
+    Setting(
         field="inspect_img",
         envvar="INSPECT_IMG",
         default="",
@@ -316,6 +326,12 @@ SETTINGS: tuple[Setting, ...] = (
         envvar="ADAPTERS_PYRIT_REPORT_FILE",
         default="reports/adapters-pyrit.html",
         help="HTML report the adapters-pyrit section writes, so it does not overwrite the other ones",
+    ),
+    Setting(
+        field="adapters_lmeval_report_file",
+        envvar="ADAPTERS_LMEVAL_REPORT_FILE",
+        default="reports/adapters-lmeval.html",
+        help="HTML report the adapters-lmeval section writes, so it does not overwrite the other ones",
     ),
     Setting(
         field="pytest_args",
@@ -424,6 +440,7 @@ class Settings:
     trustyai_service_img: str = DEFAULT_TRUSTYAI_SERVICE_IMG
     kube_rbac_proxy_img: str = ""
     lmes_img: str = ""
+    lm_eval_img: str = ""
     inspect_img: str = ""
     lighteval_img: str = ""
     garak_img: str = ""
@@ -444,6 +461,7 @@ class Settings:
     adapters_atif_report_file: str = "reports/adapters-atif.html"
     adapters_mteb_report_file: str = "reports/adapters-mteb.html"
     adapters_pyrit_report_file: str = "reports/adapters-pyrit.html"
+    adapters_lmeval_report_file: str = "reports/adapters-lmeval.html"
     pytest_args: str = ""
     registry_port: str = DEFAULT_REGISTRY_PORT
     evalhub_repo: str = ""
@@ -521,6 +539,10 @@ class Settings:
     @property
     def adapters_pyrit_report_path(self) -> Path:
         return Path(self.adapters_pyrit_report_file).expanduser()
+
+    @property
+    def adapters_lmeval_report_path(self) -> Path:
+        return Path(self.adapters_lmeval_report_file).expanduser()
 
     def with_updates(self, **updates: Any) -> Settings:
         """These settings with some values replaced; the values other ones derive from follow them."""

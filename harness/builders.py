@@ -48,7 +48,17 @@ LMES_DOCKERFILE = "Dockerfile.lmes-job"
 #: resolves from a RELATED_IMAGE_* variable needs no entry: the platform variable already
 #: reaches it. A provider without one is rendered from the template baked into the module
 #: image, so its value is fixed when that image is built - see `staged_module_context`.
-PROVIDER_PARAMS_KEYS = {"atif": "evalhub-provider-atif-image"}
+#:
+#: lm-eval is its own case: upstream declares it AS the platform's lm_evaluation_harness
+#: provider (eval-hub-contrib#349), and trustyai-service-operator#1181 gives that provider
+#: this key - not the default `evalhub-provider-lm-eval-image` the adapter's directory name
+#: would suggest, and not the `lmes-pod-image` slot the LMES job image filled before it.
+#: Against an operator checkout without the key, staging fails naming it, the way PyRIT's
+#: did before its key landed.
+PROVIDER_PARAMS_KEYS = {
+    "atif": "evalhub-provider-atif-image",
+    "lm-eval": "evalhub-provider-lm-evaluation-harness-image",
+}
 
 #: The adapters whose image `images-all` records in the image record, so `deploy-registry`
 #: and the checks read them back without being told twice.
@@ -58,6 +68,7 @@ ADAPTER_RECORD_VARS = {
     "atif": "ATIF_IMG",
     "mteb": "MTEB_IMG",
     "pyrit": "PYRIT_IMG",
+    "lm-eval": "LM_EVAL_IMG",
 }
 
 
@@ -506,9 +517,15 @@ def staged_module_context(settings: Settings, module: Path, overrides: list[tupl
             raise HarnessError(_missing_provider_params_message(module, list(values)))
         for _, adapter, image in overrides:
             # A reference the local registry serves is pulled as before; one that exists
-            # only in the engine's store has to be found on the node.
+            # only in the engine's store has to be found on the node. lm-eval takes over
+            # the platform's provider file (see PROVIDER_PARAMS_KEYS), so that is the file
+            # whose pull policy is relaxed; provider-lm-eval.yaml does not exist.
+            if adapter == "lm-eval":
+                provider_file = "provider-lm-evaluation-harness.yaml"
+            else:
+                provider_file = f"provider-{adapter}.yaml"
             if not image.startswith(f"{settings.registry_host}/"):
-                _relax_pull_policy(template / "configmaps" / "evalhub" / f"provider-{adapter}.yaml")
+                _relax_pull_policy(template / "configmaps" / "evalhub" / provider_file)
         info(f"staged {MODULE_DIR} for {', '.join(f'{key}={image}' for key, _, image in overrides)}")
         yield staged
 

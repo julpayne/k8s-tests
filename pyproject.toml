@@ -58,6 +58,7 @@ markers = [
     "benchmark: checks that submit an evaluation job and read its results",
     "image_pull_grace: the image-pull grace case, which waits out the operator's ten-minute grace before the failure is reported (own section: too slow for the default run)",
     "lmeval: checks for an LMEvalJob - its execution Pod and the NetworkPolicy that guards it - and for what the release that offboards it removes",
+    "lm_eval: the contrib lm-eval adapter section: the adapter upstream declares as the lm_evaluation_harness provider, run by the image this run built",
     "adapters: EvalHub adapters: one real benchmark per job, run as a section of their own",
     "atif: the ATIF adapter section: MLflow, generated trajectories and the manifest, provenance, unscored and version-range behaviour",
     "mteb: the MTEB adapter section: a real embedding benchmark run by the image the run built, against a model it loads itself",

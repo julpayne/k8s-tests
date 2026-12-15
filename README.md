@@ -302,6 +302,7 @@ Every one is a flag and an environment variable; `k8s-tests --help` lists them a
 | `ATIF_IMG` | *(empty)* | ATIF adapter image the adapters-atif section points EvalHub's provider at; empty keeps the operator's pin |
 | `MTEB_IMG` | *(empty)* | MTEB adapter image the adapters-mteb section points EvalHub's provider at; empty keeps the operator's pin |
 | `PYRIT_IMG` | *(empty)* | PyRIT adapter image the adapters-pyrit section points EvalHub's provider at; empty keeps the operator's pin |
+| `LM_EVAL_IMG` | *(empty)* | Contrib lm-eval adapter image the adapters-lmeval section runs as the `lm_evaluation_harness` provider (staged into its `evalhub-provider-lm-evaluation-harness-image` param, trustyai-service-operator#1181); empty keeps the operator's pin and the section skips |
 | `MLFLOW_IMG` | *(empty)* | MLflow tracking server the adapters-atif section deploys; empty uses `ghcr.io/mlflow/mlflow:v3.1.0` |
 | `EVALHUB_IMG` | *(empty)* | EvalHub operand image; empty keeps the operator's own pin (`quay.io/evalhub/evalhub:latest`) |
 | `NEMO_IMG` | *(empty)* | NeMo Guardrails server operand image, passed through `RELATED_IMAGE_ODH_TRUSTYAI_NEMO_GUARDRAILS_SERVER_IMAGE`; empty keeps the operator's own pin |
@@ -654,9 +655,10 @@ k8s-tests test --section all                  # every section, the adapters incl
 k8s-tests test --select '-m adapters'         # the same selection, into the usual report
 ```
 
-An adapter with a section of its own also has a flag: `--adapter-atif`, `--adapter-mteb`
-and `--adapter-pyrit` are the short spellings of `--section adapters-atif`,
-`--section adapters-mteb` and `--section adapters-pyrit`, and write the same report. The
+An adapter with a section of its own also has a flag: `--adapter-atif`, `--adapter-lmeval`,
+`--adapter-mteb` and `--adapter-pyrit` are the short spellings of `--section adapters-atif`,
+`--section adapters-lmeval`, `--section adapters-mteb` and `--section adapters-pyrit`, and
+write the same report. The
 flags are generated from the section list, so an adapter with no section of its own
 (CLEAR, RAGAS, ...) has none: there is nothing for it to run yet. One adapter per run -
 two adapter flags, or a flag beside `--section`, is refused rather than silently narrowed.
@@ -855,6 +857,43 @@ k8s-tests test --adapter-pyrit
 k8s-tests test --select '-m pyrit' --keep-resources
 # After the operator key lands:
 # k8s-tests --adapters pyrit --pyrit-img localhost/evalhub/community-pyrit:dev up
+```
+
+## Contrib lm-eval adapter: the `lm_evaluation_harness` provider, taken over
+
+`tests/evalhub/test_evalhub_lmeval.py` is the contrib lm-eval adapter's own section. Upstream
+declares it AS the platform's `lm_evaluation_harness` provider (eval-hub-contrib#349 renamed
+its id from `lm-eval`), so the section adds no provider: it checks the provider the operator
+already ships runs the contrib build, submits one bounded `arc_easy` job (loglikelihood, so
+with a tokenizer) against the LLM emulator, and asserts numeric `acc`/`acc_norm` plus at
+least one authenticated model request. Three more jobs are refused at startup on purpose —
+`humaneval` without `allow_code_execution`, `arc_easy` with `api_style=chat`, `arc_easy`
+without a tokenizer — and each must fail with the adapter's own error text.
+
+The checks are the cluster-observable behaviours of the adapter's own suite in
+`adapters/lm-eval/tests/` (each check's docstring names the contrib test it comes from);
+the monkeypatch-level ones (MLflow best-effort, output paths, redaction, tinyTruthfulQA
+aggregation, registry drift) stay in contrib.
+
+`LM_EVAL_IMG` staging is unlike the other adapters: the provider's key is
+`evalhub-provider-lm-evaluation-harness-image` (trustyai-service-operator#1181),
+not the default `evalhub-provider-lm-eval-image` the adapter's directory name
+would suggest - and before that PR the provider rendered from `lmes-pod-image`,
+the platform's LMES job image, so `--lm-eval-img` against an operator main
+checkout fails staging naming the missing key (the PyRIT precedent). When
+`LM_EVAL_IMG` is unset the provider runs the operator's pin - the downstream
+build of this adapter - and the section skips rather than fail against it.
+
+Like PyRIT, the section sets `EVALHUB_DISABLE_JOB_NETWORK_POLICY=true` on the EvalHub
+instance for its own duration (the adapter fetches the dataset and tokenizer from the Hub)
+and restores the previous value when the module ends.
+
+```sh
+k8s-tests --adapters lm-eval --lm-eval-img localhost/evalhub/community-lm-eval:dev up
+LM_EVAL_IMG=localhost/evalhub/community-lm-eval:dev k8s-tests test --section adapters-lmeval
+k8s-tests --adapters lm-eval images-all && ADAPTERS=lm-eval k8s-tests deploy-registry
+k8s-tests test --adapter-lmeval
+k8s-tests test --select '-m lm_eval' --keep-resources
 ```
 
 ## Collection generation authorization
