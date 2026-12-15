@@ -341,7 +341,14 @@ def evalhub_api_base(
     evalhub_instance: dict[str, Any],
     evalhub_instance_namespace: str,
 ) -> Iterator[str]:
-    """HTTPS base URL of the instance's API, through a port-forward to its Service."""
+    """HTTPS base URL of the instance's API, through a port-forward to its Service.
+
+    The forward reconnects: the modules that patch the instance's spec - the NetworkPolicy
+    env the lm-eval and PyRIT sections scope to themselves, the providers MTEB adds - roll
+    the EvalHub Pod mid-session, and `kubectl port-forward` stops with the Pod it picked.
+    Without the restart, every module sharing this forward after such a rollout would
+    face a dead port (the post-processing checks, for instance, in a full run).
+    """
     with port_forward(
         context=kube_context,
         namespace=evalhub_instance_namespace,
@@ -349,6 +356,7 @@ def evalhub_api_base(
         local_port=FORWARDED_PORT + 1,
         remote_port=EVALHUB_SERVICE_PORT,
         scheme="https",
+        reconnect=True,
     ) as base_url:
         yield base_url
 
