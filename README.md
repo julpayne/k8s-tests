@@ -866,9 +866,10 @@ declares it AS the platform's `lm_evaluation_harness` provider (eval-hub-contrib
 its id from `lm-eval`), so the section adds no provider: it checks the provider the operator
 already ships runs the contrib build, submits one bounded `arc_easy` job (loglikelihood, so
 with a tokenizer) against the LLM emulator, and asserts numeric `acc`/`acc_norm` plus at
-least one authenticated model request. Three more jobs are refused at startup on purpose —
-`humaneval` without `allow_code_execution`, `arc_easy` with `api_style=chat`, `arc_easy`
-without a tokenizer — and each must fail with the adapter's own error text.
+least one authenticated model request. Four more jobs are refused at startup on purpose —
+`humaneval` without `allow_code_execution`, `pile_arxiv` (not offered by the catalog under
+test), `arc_easy` with `api_style=chat`, `arc_easy` without a tokenizer — and each must
+fail with the adapter's own error text.
 
 The checks are the cluster-observable behaviours of the adapter's own suite in
 `adapters/lm-eval/tests/` (each check's docstring names the contrib test it comes from);

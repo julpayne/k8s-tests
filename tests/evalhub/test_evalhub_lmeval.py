@@ -24,8 +24,9 @@ the contrib test it comes from:
   one is refused at startup;
 - the startup refusals (`test_mmlu_with_chat_endpoint_raises`,
   `test_loglikelihood_benchmark_without_tokenizer_is_rejected_at_startup`,
-  `test_humaneval_raises_with_helpful_message`): three jobs the adapter must
-  fail fast, each with the reason the adapter's own errors carry;
+  `test_humaneval_raises_with_helpful_message`, plus the catalog's own not-offered
+  refusal for `pile_arxiv`): four jobs the adapter must fail fast, each with the
+  reason the adapter's own errors carry;
 - the provider listing (`test_provider_yaml_exposes_every_lmevaljob_benchmark`):
   the API serves the provider, the image under test, and the benchmarks the
   jobs name.
@@ -118,10 +119,11 @@ class Refusal:
     phrases: tuple[str, ...]
 
 
-# The three refusals, each from a contrib test that monkeypatches the adapter
-# directly. They are ordered as the adapter checks them: the code-execution
-# gate (resolve_tasks), the chat/loglikelihood preflight (preflight_check),
-# then the tokenizer requirement (resolve_tokenizer_backend).
+# The four refusals. The first, third and fourth come from contrib tests that
+# monkeypatch the adapter directly; `not-offered` is the catalog's refusal. They
+# are ordered as the adapter checks them: the code-execution gate
+# (resolve_tasks), the catalog offering, the chat/loglikelihood preflight
+# (preflight_check), then the tokenizer requirement (resolve_tokenizer_backend).
 REFUSALS: tuple[Refusal, ...] = (
     Refusal(
         id="unsafe-code",
