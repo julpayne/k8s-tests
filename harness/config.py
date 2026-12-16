@@ -441,7 +441,8 @@ SETTINGS: tuple[Setting, ...] = (
         default="true",
         help=(
             "true lets a Kind cluster with no OIDC provider accept unauthenticated clients; "
-            "set false to exercise the gateway's authentication"
+            "false makes the gateway check each client's credential, which the harness does not "
+            "configure or document (obtain one from the OpenShell chart or its upstream docs)"
         ),
     ),
     Setting(

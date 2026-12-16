@@ -774,7 +774,12 @@ def test_install_checks_the_release_and_warns_even_with_calico(helm_commands, mo
     monkeypatch.setattr(openshell, "wait_for_gateway", Mock())
     openshell.install_openshell(settings)
     assert "metadata" in helm_commands.call_args_list[0].args[0]
-    assert "upgrade" in helm_commands.call_args.args[0]
+    # An absent, verified slot installs; an existing, verified OpenShell release upgrades.
+    command = helm_commands.call_args.args[0]
+    if existing:
+        assert "upgrade" in command
+    else:
+        assert "install" in command and "upgrade" not in command
     assert "enforcement is unverified" in capsys.readouterr().err
 
 
@@ -1661,3 +1666,62 @@ def test_a_response_slower_than_http_timeout_still_succeeds(monkeypatch):
         server.shutdown()
         server.server_close()
     assert result == (200, '{"version": "0.1.12"}')
+
+
+def test_the_install_refuses_a_zero_verification_budget_before_anything_is_applied(monkeypatch, capsys):
+    monkeypatch.setattr(openshell, "require_tool", Mock(side_effect=AssertionError("nothing may run")))
+    monkeypatch.setattr(openshell, "kube", Mock(side_effect=AssertionError("nothing may be applied")))
+    monkeypatch.setattr(openshell, "run", Mock(side_effect=AssertionError("nothing may run")))
+    with pytest.raises(HarnessError, match="no budget"):
+        openshell.install_openshell(Settings(timeout="0s"))
+    assert capsys.readouterr().out == ""
+
+
+def test_a_zero_verification_budget_still_renders_a_dry_run(capsys):
+    openshell.install_openshell(Settings(timeout="0s"), dry_run=True)
+    assert "nothing was installed" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ("variable", "value"),
+    [("HELM_KUBEAPISERVER", "https://other:6443"), ("HELM_KUBECONTEXT", "kind-other")],
+)
+def test_openshell_status_omits_the_helm_section_when_helm_would_read_another_cluster(
+    monkeypatch, capsys, variable, value
+):
+    for key in ("HELM_KUBEAPISERVER", "HELM_KUBECONTEXT"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv(variable, value)
+    monkeypatch.setattr(openshell, "kube", Mock(return_value=""))
+    monkeypatch.setattr(openshell.shutil, "which", lambda name: "/usr/bin/helm")
+    monkeypatch.setattr(openshell, "run", Mock(side_effect=AssertionError("helm must not run")))
+    openshell.openshell_status(Settings())
+    assert "skipping the Helm section" in capsys.readouterr().err
+
+
+def test_openshell_status_runs_helm_against_the_verified_context(monkeypatch, capsys):
+    for key in ("HELM_KUBEAPISERVER", "HELM_KUBECONTEXT"):
+        monkeypatch.delenv(key, raising=False)
+    runner = Mock(return_value=subprocess.CompletedProcess(["helm"], 0, "NAME NAMESPACE\nl\n", ""))
+    monkeypatch.setattr(openshell, "kube", Mock(return_value=""))
+    monkeypatch.setattr(openshell.shutil, "which", lambda name: "/usr/bin/helm")
+    monkeypatch.setattr(openshell, "run", runner)
+    openshell.openshell_status(Settings())
+    command = runner.call_args.args[0]
+    assert command[1:4] == ["--kube-context", "kind-trustyai", "list"]
+
+
+def test_the_api_wait_retries_within_a_short_budget(monkeypatch):
+    calls = []
+
+    def fake_run(*args, **kwargs):
+        calls.append(args)
+        return subprocess.CompletedProcess(args[0], 1, "", "connection refused")
+
+    sleeps = []
+    monkeypatch.setattr(cluster, "run", fake_run)
+    monkeypatch.setattr(cluster.time, "sleep", lambda seconds: sleeps.append(seconds))
+    with pytest.raises(HarnessError, match="did not become reachable"):
+        cluster.wait_for_api(Settings(timeout="150ms"))
+    assert len(calls) >= 2
+    assert sleeps and all(seconds < 2 for seconds in sleeps)

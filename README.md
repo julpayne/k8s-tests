@@ -336,7 +336,7 @@ Every one is a flag and an environment variable; `k8s-tests --help` lists them a
 | `OPENSHELL_RELEASE` | `openshell` | Helm release name for the gateway |
 | `OPENSHELL_CHART` | `oci://quay.io/ai-openshell/charts/openshell` | OCI chart the gateway installs from |
 | `OPENSHELL_CHART_VERSION` | `0.1.12` | Chart version; the gateway and the Go SDK are pinned to it |
-| `OPENSHELL_ALLOW_UNAUTHENTICATED` | `true` | Let a Kind cluster with no OIDC provider accept unauthenticated clients; set `false` to exercise the gateway's authentication |
+| `OPENSHELL_ALLOW_UNAUTHENTICATED` | `true` | Let a Kind cluster with no OIDC provider accept unauthenticated clients; set `false` to make the gateway check each client's credential (which credential to supply, and how to obtain one, is not yet documented here) |
 | `AGENT_SANDBOX_MANIFEST` | `…/agent-sandbox/releases/download/v1.0.14/sandbox.yaml` | Agent Sandbox controller and CRD manifest applied before the gateway; a pinned release, never `latest/download` |
 | `CNI` | `kindnet` | `kindnet` (NetworkPolicy is not enforced) or `calico` (pinned manifest, verify enforcement with a traffic probe) |
 
@@ -619,7 +619,11 @@ Read this before recording anything from it:
 - **Single node, node-local PVCs.** Scheduling, HA, eviction and multi-node egress
   behaviour are not exercised.
 - **Authentication.** Installed unauthenticated by default because Kind has no OIDC
-  provider; flip `OPENSHELL_ALLOW_UNAUTHENTICATED=false` for auth tests.
+  provider. Setting `OPENSHELL_ALLOW_UNAUTHENTICATED=false` turns the override off, so the
+  gateway checks each client's credential — but the harness does not configure or document
+  the credential it accepts or how to obtain one (the chart's authentication settings are
+  not yet covered here), so flipping it alone leaves no usable credential step. Auth tests
+  need a credential obtained from the OpenShell chart or its upstream documentation.
 - **Uninstall retention.** `openshell-uninstall` removes the Helm release only; the
   namespace, its PVCs and the cluster-scoped Agent Sandbox controller and CRDs remain
   until `k8s-tests down` deletes the cluster.

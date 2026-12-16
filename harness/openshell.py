@@ -9,10 +9,11 @@ does not provide OpenShift Security Context Constraints (SCC) or reproduce the
 target cluster's admission policy, SELinux/MCS, OVN, audit or UID allocation.
 
 `install_openshell` applies the pinned Agent Sandbox manifest, creates the sandbox
-namespace, and `helm upgrade --install`s the pinned OpenShell gateway chart
+namespace, and installs the pinned OpenShell gateway chart
 (`oci://quay.io/ai-openshell/charts/openshell` at OPENSHELL_CHART_VERSION) with
 `workspaceMode=shared`, the release namespace as the sandbox namespace, and a
-StatefulSet workload. Idempotent: re-running performs the upgrade and re-verifies.
+StatefulSet workload. Idempotent: a slot that is empty is `helm install`ed, an
+existing verified OpenShell release is `helm upgrade --install`ed and re-verified.
 `--dry-run` renders the install commands without a cluster or Helm.
 """
 
@@ -436,13 +437,23 @@ def install_openshell(settings: Settings, *, dry_run: bool = False) -> None:
     # Refuse an invalid TIMEOUT before anything is printed or applied, and reuse the
     # validated duration for every wait this install issues.
     timeout = duration_arg(settings.timeout)
+    if not dry_run and timeout_seconds(settings.timeout) <= 0:
+        # TIMEOUT=0s can still pass the rollout waits (the resources are already there),
+        # but the gateway check after them cannot run: its port-forward deadline is
+        # already expired, so the install could never report success. Fail before
+        # anything is applied instead.
+        raise HarnessError(
+            f"TIMEOUT {settings.timeout!r} leaves no budget to verify the gateway; "
+            "set a positive timeout to install the OpenShell gateway"
+        )
+    release_exists = False
     if dry_run:
         helm = "helm"
         info("dry run: printing the commands without a cluster or Helm")
     else:
         helm = require_tool("helm", "install helm with OCI and get metadata support to install the OpenShell gateway")
         require_tool(settings.kubectl, "install kubectl, or set KUBECTL to its path")
-        _require_openshell_target(settings, helm)
+        release_exists = _require_openshell_target(settings, helm)
         require_server_version(settings)
         require_default_storage_class(settings)
         warn_on_policy_cni(settings)
@@ -486,9 +497,12 @@ def install_openshell(settings: Settings, *, dry_run: bool = False) -> None:
     # workspaceMode=shared with one sandbox namespace is the model the sandbox work
     # targets; the gateway StatefulSet keeps its SQLite database on a PVC, and each
     # sandbox gets a workspace PVC, both on the default StorageClass.
+    # A slot verified empty is installed into, not upgraded: a release that took the
+    # slot in between then conflicts instead of being adopted into `upgrade --install`.
+    # An existing, verified OpenShell release keeps the idempotent upgrade.
+    action: list[object] = ["upgrade", "--install"] if (dry_run or release_exists) else ["install"]
     command: list[object] = [
-        "upgrade",
-        "--install",
+        *action,
         settings.openshell_release,
         settings.openshell_chart,
         "--version",
@@ -575,27 +589,44 @@ def openshell_status(settings: Settings) -> None:
     if helm is None:
         info("helm is not installed; skipping the chart and app version (install helm 3 with OCI support)")
         return
+    problem = _helm_override(settings)
+    if problem:
+        # The kubectl sections above name the verified context; Helm does not follow it,
+        # so its output may come from another cluster. Omit the Helm section instead of
+        # mixing clusters in one report.
+        warn(f"{problem}; skipping the Helm section of the status output")
+        return
     listing = run(_helm_argv(settings, helm, "list", "--namespace", namespace), capture=True)
     if listing.stdout.strip():
         print(listing.stdout.strip())
 
 
-def _require_openshell_target(settings: Settings, helm: str) -> bool:
-    """Verify the Kind target and return whether the OpenShell release exists."""
-    require_kind_context(settings)
-    # Helm can override the server even with an explicit --kube-context.
+def _helm_override(settings: Settings) -> str | None:
+    """Helm environment overrides that point Helm at a different target than the verified context.
+
+    Helm can override the server even with an explicit `--kube-context`; refuse an
+    inherited `HELM_KUBEAPISERVER` outright, and an inherited `HELM_KUBECONTEXT` that
+    names any other context. A value naming the verified context itself is the same
+    target the harness verified. Returns the refusal message, or None when Helm is
+    aimed at the verified target.
+    """
     if os.environ.get("HELM_KUBEAPISERVER"):
-        raise HarnessError("unset HELM_KUBEAPISERVER to use the verified Kind context")
-    # The verified context is passed as an explicit --kube-context on every Helm call,
-    # but refuse an inherited HELM_KUBECONTEXT that names any other context rather than
-    # trust flag precedence to keep this release operation on the Kind cluster. A value
-    # naming the verified context itself is the same target the harness verified.
+        return "unset HELM_KUBEAPISERVER to use the verified Kind context"
     context_override = os.environ.get("HELM_KUBECONTEXT")
     if context_override and context_override != settings.kube_context:
-        raise HarnessError(
+        return (
             f"HELM_KUBECONTEXT is set to {context_override}; unset it or set it to "
             f"{settings.kube_context} to use the verified Kind context"
         )
+    return None
+
+
+def _require_openshell_target(settings: Settings, helm: str) -> bool:
+    """Verify the Kind target and return whether the OpenShell release exists."""
+    require_kind_context(settings)
+    problem = _helm_override(settings)
+    if problem:
+        raise HarnessError(problem)
     release = settings.openshell_release
     namespace = settings.openshell_namespace
     result = run(

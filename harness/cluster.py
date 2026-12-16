@@ -206,7 +206,10 @@ def wait_for_api(settings: Settings) -> None:
             == 0
         ):
             return
-        time.sleep(2)
+        # Leave room for another probe inside a short budget: the cadence stays at two
+        # seconds while the wait has time to spare and tightens as the deadline nears.
+        remaining = deadline - time.monotonic()
+        time.sleep(min(2, max(0.05, remaining / 2)))
     raise HarnessError(f"the API server for {settings.kube_context} did not become reachable within {settings.timeout}")
 
 
