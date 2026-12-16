@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import http.client
 import http.server
 import subprocess
 import threading
@@ -491,6 +492,41 @@ def test_pending_marker_cannot_override_ready_or_unknown_nodes(monkeypatch, veri
         cluster.ensure_calico(Settings(cni="calico"), created=False)
 
 
+def test_a_node_without_a_ready_condition_blocks_the_resume(monkeypatch, verified_kind_context):
+    monkeypatch.setattr(cluster, "kube_result", pod_list("pod/coredns-abc"))
+
+    def fake_kube(settings, *args, **kwargs):
+        if "namespace" in args:
+            return "pending"
+        jsonpath = str(args[-1])
+        if "conditions" in jsonpath:
+            return "False"  # only one of the two nodes reports a Ready condition
+        return "node-a node-b"
+
+    monkeypatch.setattr(cluster, "kube", fake_kube)
+    with pytest.raises(HarnessError, match="NotReady"):
+        cluster.ensure_calico(Settings(cni="calico"), created=False)
+
+
+def test_every_node_explicitly_notready_resumes_the_bootstrap(monkeypatch, verified_kind_context):
+    calls: list[tuple[object, ...]] = []
+    monkeypatch.setattr(cluster, "kube_result", pod_list("pod/coredns-abc"))
+
+    def fake_kube(settings, *args, **kwargs):
+        calls.append(args)
+        if "namespace" in args:
+            return "pending"
+        jsonpath = str(args[-1])
+        if "conditions" in jsonpath:
+            return "False False"
+        return "node-a node-b"
+
+    monkeypatch.setattr(cluster, "kube", fake_kube)
+    cluster.ensure_calico(Settings(cni="calico"), created=False)
+    apply = next(call for call in calls if "apply" in call)
+    assert CALICO_MANIFEST in apply
+
+
 def test_interrupted_calico_apply_leaves_the_marker_for_retry(monkeypatch, verified_kind_context):
     calls = []
 
@@ -507,6 +543,37 @@ def test_interrupted_calico_apply_leaves_the_marker_for_retry(monkeypatch, verif
         ("annotate", "namespace", "kube-system", f"{cluster.CALICO_BOOTSTRAP}=pending"),
         ("apply", "-f", CALICO_MANIFEST),
     ]
+
+
+def test_a_failed_pending_annotation_deletes_only_the_cluster_this_run_created(monkeypatch, verified_kind_context):
+    deleted: list[str] = []
+    monkeypatch.setattr(cluster, "delete", lambda settings: deleted.append(settings.kind_cluster))
+
+    def interrupted(settings, *args, **kwargs):
+        if "annotate" in args:
+            raise HarnessError("connection refused")
+        raise AssertionError("nothing may be applied after the marker could not be recorded")
+
+    monkeypatch.setattr(cluster, "kube", interrupted)
+    with pytest.raises(HarnessError, match="pending Calico bootstrap annotation"):
+        cluster.ensure_calico(Settings(cni="calico", kind_cluster="dev"), created=True)
+    assert deleted == ["dev"]
+
+
+def test_a_failed_deletion_after_a_failed_annotation_says_what_to_run(monkeypatch, verified_kind_context):
+    def boom(settings):
+        raise HarnessError("kind is not installed")
+
+    monkeypatch.setattr(cluster, "delete", boom)
+
+    def interrupted(settings, *args, **kwargs):
+        if "annotate" in args:
+            raise HarnessError("connection refused")
+        raise AssertionError("nothing may be applied after the marker could not be recorded")
+
+    monkeypatch.setattr(cluster, "kube", interrupted)
+    with pytest.raises(HarnessError, match="k8s-tests down"):
+        cluster.ensure_calico(Settings(cni="calico"), created=True)
 
 
 def test_a_failed_daemonset_listing_stops_calico_before_anything_is_applied(monkeypatch, verified_kind_context):
@@ -895,6 +962,27 @@ def test_invalid_timeout_is_refused(duration):
         cluster.timeout_seconds(duration)
 
 
+@pytest.mark.parametrize(
+    "timeout,expected",
+    [
+        ("300", "300s"),
+        ("20", "20s"),
+        ("0", "0s"),
+        ("300s", "300s"),
+        ("1m30s", "1m30s"),
+        ("500ms", "500ms"),
+        ("1h5m0.5s", "1h5m0.5s"),
+    ],
+)
+def test_duration_arg_normalizes_bare_seconds_and_keeps_suffixed_values(timeout, expected):
+    assert cluster.duration_arg(timeout) == expected
+
+
+def test_duration_arg_refuses_an_invalid_timeout_before_any_command_runs():
+    with pytest.raises(HarnessError, match="TIMEOUT"):
+        cluster.duration_arg("1m 30s")
+
+
 def test_gateway_wait_uses_the_configured_deadline_and_prints_the_api_port(monkeypatch, capsys):
     monkeypatch.setattr(openshell, "_free_port", lambda: 12345)
     monkeypatch.setattr(openshell, "_health_port", lambda settings: 8081)
@@ -1122,6 +1210,119 @@ def test_get_reads_a_chunked_response():
             pass
 
     server = http.server.HTTPServer(("127.0.0.1", 0), Chunked)
+    server.daemon_threads = True
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        result = openshell._get(f"http://127.0.0.1:{server.server_port}/healthz", time.monotonic() + 5)
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert result == (200, '{"version": "0.1.12"}')
+
+
+def test_get_rejects_a_body_that_ends_before_the_declared_content_length():
+    class Truncated(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Length", "64")
+            self.end_headers()
+            self.wfile.write(b"{")
+            # the connection closes with the body unfinished
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), Truncated)
+    server.daemon_threads = True
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        result = openshell._get(f"http://127.0.0.1:{server.server_port}/healthz", time.monotonic() + 5)
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert result is None
+
+
+def test_read_body_raises_when_eof_comes_before_content_length():
+    class FakeResponse:
+        def __init__(self):
+            self.length = 10
+
+        def read1(self, size):
+            return next(self._chunks)
+
+    response = FakeResponse()
+    response._chunks = iter([b"ab", b""])
+    with pytest.raises(http.client.IncompleteRead):
+        openshell._read_body(response, time.monotonic() + 5)
+
+
+def test_get_reads_a_close_delimited_response():
+    class CloseDelimited(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(b'{"version": "0.1.12"}')
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), CloseDelimited)
+    server.daemon_threads = True
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        result = openshell._get(f"http://127.0.0.1:{server.server_port}/healthz", time.monotonic() + 5)
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert result == (200, '{"version": "0.1.12"}')
+
+
+def test_a_stalled_response_is_bounded_by_the_attempt_cap(monkeypatch):
+    monkeypatch.setattr(openshell, "ATTEMPT_TIMEOUT", 0.5)
+
+    class Stall(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            time.sleep(30)  # never answers within the attempt cap
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), Stall)
+    server.daemon_threads = True
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        started = time.monotonic()
+        result = openshell._get(f"http://127.0.0.1:{server.server_port}/healthz", started + 30)
+        elapsed = time.monotonic() - started
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert result is None
+    assert elapsed < 10
+
+
+def test_a_response_slower_than_http_timeout_still_succeeds(monkeypatch):
+    monkeypatch.setattr(openshell, "HTTP_TIMEOUT", 0.2)
+
+    class Slow(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            body = b'{"version": "0.1.12"}'
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            time.sleep(0.5)  # slower than HTTP_TIMEOUT, but within the attempt budget
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), Slow)
     server.daemon_threads = True
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()

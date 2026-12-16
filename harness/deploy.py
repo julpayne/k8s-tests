@@ -19,7 +19,7 @@ from kubernetes.client.exceptions import ApiException
 
 from harness import arch
 from harness.arch import operator_repo
-from harness.cluster import kube, kube_result
+from harness.cluster import duration_arg, kube, kube_result
 from harness.config import (
     IMAGE_RECORD_VARS,
     IMAGES_ENV_DEPLOYED_MARKER,
@@ -155,7 +155,7 @@ def apply_external_crds(settings: Settings) -> None:
             "wait",
             "--for=condition=Established",
             f"crd/{name}",
-            f"--timeout={settings.timeout}",
+            f"--timeout={duration_arg(settings.timeout)}",
             capture=True,
         )
 
@@ -344,7 +344,7 @@ def deploy_modular(settings: Settings, workdir: Path) -> None:
         "rollout",
         "status",
         f"deployment/{MODULE_OPERATOR_DEPLOYMENT}",
-        f"--timeout={settings.timeout}",
+        f"--timeout={duration_arg(settings.timeout)}",
     )
     seed_prometheus(settings)
     ensure_tls_secrets(settings, workdir)
@@ -426,7 +426,7 @@ def deploy_single(settings: Settings, workdir: Path) -> None:
         "rollout",
         "status",
         f"deployment/{WORKLOAD_OPERATOR_DEPLOYMENT}",
-        f"--timeout={settings.timeout}",
+        f"--timeout={duration_arg(settings.timeout)}",
     )
 
 

@@ -145,6 +145,22 @@ def timeout_seconds(timeout: str) -> float:
     return seconds
 
 
+def duration_arg(timeout: str) -> str:
+    """A duration kubectl and Helm accept: bare seconds gain an `s` suffix.
+
+    `timeout_seconds` reads bare seconds for the Python-side deadlines, but
+    kubectl's `--timeout` and Helm's `--timeout` parse Go durations, where a
+    bare `300` is "missing unit in duration". Normalize bare values to `<n>s`
+    before any command runs, so both spellings mean the same thing everywhere;
+    suffixed durations such as `20s` and `1m30s` are passed through unchanged.
+    """
+    value = timeout.strip()
+    timeout_seconds(value)  # refuse an invalid TIMEOUT before any command runs
+    if value.isascii() and value.isdigit():
+        return f"{value}s"
+    return value
+
+
 def wait_for_api(settings: Settings) -> None:
     """Wait for the API server, which a just-started node needs a moment to answer."""
     deadline = time.monotonic() + timeout_seconds(settings.timeout)
@@ -343,7 +359,30 @@ def ensure_calico(settings: Settings, created: bool) -> None:
     """
     _require_kind_context(settings)
     if created:
-        kube(settings, "annotate", "namespace", "kube-system", f"{CALICO_BOOTSTRAP}=pending")
+        try:
+            kube(settings, "annotate", "namespace", "kube-system", f"{CALICO_BOOTSTRAP}=pending")
+        except HarnessError as exc:
+            # Without the marker a rerun would refuse to identify the CNI on this
+            # cluster, stranding one this invocation created (no kindnet, no Calico
+            # yet). Remove only the cluster this invocation created; an existing
+            # cluster is never deleted here.
+            warn(
+                f"cannot record the pending Calico bootstrap annotation ({exc}); "
+                "deleting the Kind cluster this run created"
+            )
+            try:
+                delete(settings)
+            except HarnessError as cleanup:
+                raise HarnessError(
+                    f"cannot record the pending Calico bootstrap annotation on kube-system: {exc}; "
+                    f"the Kind cluster {settings.kind_cluster} this run created could not be deleted either "
+                    f"({cleanup}); run 'k8s-tests down' to remove it"
+                ) from exc
+            raise HarnessError(
+                f"cannot record the pending Calico bootstrap annotation on kube-system: {exc}; "
+                f"the Kind cluster {settings.kind_cluster} this run created has been deleted, "
+                "so a retry starts clean"
+            ) from exc
         pending = True
     else:
         evidence = _cni_evidence(settings)
@@ -387,6 +426,14 @@ def ensure_calico(settings: Settings, created: bool) -> None:
                     f"cannot identify the CNI on {settings.kind_cluster} or verify an interrupted Calico bootstrap. "
                     "Refusing to install a second CNI. Recreate the cluster with CNI=calico."
                 )
+            nodes = kube(
+                settings,
+                "get",
+                "nodes",
+                "-o",
+                "jsonpath={.items[*].metadata.name}",
+                capture=True,
+            )
             ready = kube(
                 settings,
                 "get",
@@ -395,12 +442,27 @@ def ensure_calico(settings: Settings, created: bool) -> None:
                 "jsonpath={.items[*].status.conditions[?(@.type=='Ready')].status}",
                 capture=True,
             )
-            if set(ready.split()) != {"False"}:
-                raise HarnessError("cannot resume Calico bootstrap unless nodes are known to be NotReady")
+            reported = ready.split()
+            names = nodes.split()
+            # Every listed node must carry a Ready condition reading False. A node
+            # with no Ready condition reports nothing here, so it must not count as
+            # verified: as many values as there are nodes, and each of them False.
+            if not names or len(reported) != len(names) or any(status != "False" for status in reported):
+                raise HarnessError(
+                    "cannot resume Calico bootstrap unless every node explicitly reports NotReady (Ready=False)"
+                )
     info(f"applying the pinned Calico manifest ({CALICO_MANIFEST})")
     kube(settings, "apply", "-f", CALICO_MANIFEST)
     info("waiting for the Calico node rollout")
-    kube(settings, "-n", "kube-system", "rollout", "status", "daemonset/calico-node", f"--timeout={settings.timeout}")
+    kube(
+        settings,
+        "-n",
+        "kube-system",
+        "rollout",
+        "status",
+        "daemonset/calico-node",
+        f"--timeout={duration_arg(settings.timeout)}",
+    )
     if pending:
         kube(settings, "annotate", "namespace", "kube-system", f"{CALICO_BOOTSTRAP}-")
 
@@ -467,7 +529,7 @@ def create(settings: Settings) -> None:
     wait_for_api(settings)
     if settings.cni == "calico":
         ensure_calico(settings, created)
-    kube(settings, "wait", "--for=condition=Ready", "nodes", "--all", f"--timeout={settings.timeout}")
+    kube(settings, "wait", "--for=condition=Ready", "nodes", "--all", f"--timeout={duration_arg(settings.timeout)}")
     warn_on_policy_cni(settings)
     info(f"Kind cluster {settings.kind_cluster} is ready on context {settings.kube_context}")
 
@@ -525,6 +587,7 @@ __all__ = [
     "create",
     "default_cni_disabled",
     "delete",
+    "duration_arg",
     "ensure_calico",
     "kind_environment",
     "kube",

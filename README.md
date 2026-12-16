@@ -580,8 +580,11 @@ Read this before recording anything from it:
   down` first. Before applying Calico, the harness checks the selected context's
   API server and CA against the named Kind cluster. Aliases for the same cluster work.
   If Calico is absent on an existing cluster, recovery requires a pending bootstrap
-  annotation on `kube-system` and no Ready nodes. Otherwise the harness refuses
-  to install a second CNI.
+  annotation on `kube-system` and at least one node explicitly reporting its Ready
+  condition, with every reported value `False` — `kubectl get nodes` must report
+  `Ready=False` for each node it lists. A node whose status is `Unknown`, or one
+  with no Ready condition at all, is not verified: a pending marker and an unknown
+  node status are insufficient, and the harness refuses to install a second CNI.
   `cluster` warns loudly when no policy-enforcing CNI (Calico or Cilium) is found; with
   `CNI=calico`, verify enforcement with a curl probe pod before trusting it. With kindnet,
   record functional results only, never isolation results.

@@ -29,7 +29,7 @@ import time
 import urllib.parse
 from collections.abc import Sequence
 
-from harness.cluster import kube, timeout_seconds, warn_on_policy_cni
+from harness.cluster import duration_arg, kube, timeout_seconds, warn_on_policy_cni
 from harness.config import Settings
 from harness.shell import HarnessError, info, require_tool, run, warn
 
@@ -39,6 +39,10 @@ AGENT_SANDBOX_DEPLOYMENT = "agent-sandbox-controller"
 # Service, so the readiness poll forwards to the StatefulSet's health port.
 GATEWAY_HEALTH_PORT = 8081
 HTTP_TIMEOUT = 5
+# How long one gateway probe may take, independent of the poll's overall budget:
+# a response slower than HTTP_TIMEOUT still succeeds when it finishes within the
+# attempt, while a stalled one is cut loose with budget left for the poll to try again.
+ATTEMPT_TIMEOUT = 20
 
 
 def truthy(value: str) -> bool:
@@ -269,17 +273,25 @@ def _read_body(response: http.client.HTTPResponse, deadline: float) -> bytes:
     `read1` performs at most one buffered read per call, and every read under
     it goes through the deadline-enforcing reader, so a gateway that dribbles
     the response cannot stretch the probe past the deadline the way an
-    unbounded `read()` could.
+    unbounded `read()` could. A fixed-length body (one with a Content-Length)
+    that ends before the declared length is rejected with IncompleteRead;
+    chunked and close-delimited responses carry no declared length and end
+    where the gateway ends them.
     """
+    expected = response.length  # None for chunked and close-delimited responses
     chunks: list[bytes] = []
+    received = 0
     while True:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise TimeoutError("the gateway did not finish its response before the deadline")
         chunk = response.read1(8192)
         if not chunk:
+            if expected is not None and received < expected:
+                raise http.client.IncompleteRead(b"".join(chunks), expected - received)
             return b"".join(chunks)
         chunks.append(chunk)
+        received += len(chunk)
 
 
 def _get(url: str, deadline: float) -> tuple[int, str] | None:
@@ -299,23 +311,27 @@ def _get(url: str, deadline: float) -> tuple[int, str] | None:
     target = parsed.path or "/"
     if parsed.query:
         target = f"{target}?{parsed.query}"
-    # One absolute deadline for the whole probe, from the connect to the last
-    # body byte. urllib's urlopen could not honour it: the status line and the
-    # headers are read inside that one call, with no chance to shrink the
-    # socket timeout per operation or to raise when the budget is gone.
-    connection = connection_class(parsed.hostname, port, timeout=min(HTTP_TIMEOUT, remaining))
+    # One absolute deadline for the whole attempt, from the connect to the
+    # last body byte, bounded both by the poll budget and by ATTEMPT_TIMEOUT,
+    # so a stalled response cannot consume the entire poll deadline and leaves
+    # budget for another attempt. urllib's urlopen could not honour it: the
+    # status line and the headers are read inside that one call, with no
+    # chance to shrink the socket timeout per operation or to raise when the
+    # budget is gone.
+    attempt_deadline = min(deadline, time.monotonic() + ATTEMPT_TIMEOUT)
+    connection = connection_class(parsed.hostname, port, timeout=min(HTTP_TIMEOUT, attempt_deadline - time.monotonic()))
     try:
         connection.connect()
-        _remaining(deadline)  # the connect itself must not have eaten the budget
+        _remaining(attempt_deadline)  # the connect itself must not have eaten the attempt budget
         connection.request("GET", target)
         sock = connection.sock
         assert sock is not None  # connect() succeeded, so the request has a socket
         response = http.client.HTTPResponse(sock, method="GET")
         # Drop the makefile reader built in __init__; ours bounds every read by the deadline.
         response.fp.close()
-        response.fp = _DeadlineResponseReader(sock, deadline)  # type: ignore[assignment]
+        response.fp = _DeadlineResponseReader(sock, attempt_deadline)  # type: ignore[assignment]
         response.begin()  # the status line and the headers are read under the same deadline
-        body = _read_body(response, deadline)
+        body = _read_body(response, attempt_deadline)
         return response.status, body.decode("utf-8", "replace")
     except (http.client.HTTPException, OSError):
         # Connection refused while the port-forward is not up yet, a read that
@@ -485,7 +501,7 @@ def install_openshell(settings: Settings, *, dry_run: bool = False) -> None:
         "rollout",
         "status",
         f"deployment/{AGENT_SANDBOX_DEPLOYMENT}",
-        f"--timeout={settings.timeout}",
+        f"--timeout={duration_arg(settings.timeout)}",
     )
 
     info(f"creating namespace {settings.openshell_namespace}")
@@ -525,7 +541,7 @@ def install_openshell(settings: Settings, *, dry_run: bool = False) -> None:
         settings.openshell_namespace,
         "--wait",
         "--timeout",
-        settings.timeout,
+        duration_arg(settings.timeout),
         "--set",
         "server.drivers.kubernetes.workspaceMode=shared",
         "--set",
@@ -555,7 +571,7 @@ def install_openshell(settings: Settings, *, dry_run: bool = False) -> None:
         "rollout",
         "status",
         f"statefulset/{settings.openshell_release}",
-        f"--timeout={settings.timeout}",
+        f"--timeout={duration_arg(settings.timeout)}",
     )
 
     if dry_run:
@@ -653,7 +669,7 @@ def uninstall_openshell(settings: Settings) -> None:
                 namespace,
                 "--wait",
                 "--timeout",
-                settings.timeout,
+                duration_arg(settings.timeout),
             )
         )
     elif _release_not_found(status):
