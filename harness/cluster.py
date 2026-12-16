@@ -2,8 +2,15 @@
 
 from __future__ import annotations
 
+import contextlib
+import json
+import re
 import subprocess
+import tempfile
 import time
+from pathlib import Path
+
+import yaml
 
 from harness import resources
 from harness.config import Settings
@@ -14,6 +21,29 @@ NODE_LABEL = "io.x-k8s.kind.cluster"
 
 # How long a just-started node gets before the API server has to answer.
 DEFAULT_API_TIMEOUT = 300
+
+# The pod-network subnet the pinned Calico manifest pools from. A Kind cluster created
+# without a matching `networking.podSubnet` would get Calico's default pool anyway, so
+# the effective config always carries this one when Calico is requested.
+KIND_CALICO_POOL = "192.168.0.0/16"
+
+# Pinned Calico manifest, applied after cluster creation when CNI=calico. Pinned
+# to an explicit patch release; never a `latest` URL, so a recreated cluster gets
+# the same CNI every time.
+CALICO_MANIFEST = "https://raw.githubusercontent.com/projectcalico/calico/v3.29.1/manifests/calico.yaml"
+
+# Installation evidence only. A traffic probe is needed to verify enforcement. The only
+# CNIs the harness knows are Kind's kindnet DaemonSet, Calico's calico-node DaemonSet
+# (created by the pinned manifest) and Cilium's cilium DaemonSet. Evidence is matched
+# against these names exactly; a pod counts only when a DaemonSet with one of these names
+# owns it in the pod's ownerReferences, so an unrelated workload in kube-system cannot
+# sway the decision.
+KINDNET_DAEMONSET = "kindnet"
+CALICO_DAEMONSET = "calico-node"
+CILIUM_DAEMONSET = "cilium"
+CNI_DAEMONSETS = (KINDNET_DAEMONSET, CALICO_DAEMONSET, CILIUM_DAEMONSET)
+POLICY_CNI_DAEMONSETS = (CALICO_DAEMONSET, CILIUM_DAEMONSET)
+CALICO_BOOTSTRAP = "k8s-tests.trustyai.org/calico-bootstrap"
 
 
 def kind_environment(settings: Settings, provider: str = "") -> dict[str, str]:
@@ -106,15 +136,61 @@ def start_registry(settings: Settings) -> None:
         start_container(settings, name)
 
 
-def timeout_seconds(timeout: str) -> int:
-    """A kubectl duration - `300s`, `5m`, a bare number - as seconds."""
+_UNIT_NS = {"ns": 1, "us": 1000, "µs": 1000, "μs": 1000, "ms": 10**6, "s": 10**9, "m": 60 * 10**9, "h": 3600 * 10**9}
+# time.ParseDuration accepts at most math.MaxInt64 nanoseconds for a nonnegative duration.
+_MAX_DURATION_NS = 2**63 - 1
+_COMPONENT = re.compile(r"([0-9]*)(?:\.([0-9]*))?([a-zµμ]+)")
+
+
+def _fraction_ns(digits: str, unit: int) -> int:
+    """Match Go's bounded fraction and float64 rounding near the duration limit."""
+    fraction = 0
+    scale = 1.0
+    for digit in digits:
+        candidate = fraction * 10 + int(digit)
+        if candidate > 1 << 63:
+            break
+        fraction = candidate
+        scale *= 10.0
+    return int(fraction * (unit / scale))
+
+
+def _parse_duration(timeout: str) -> tuple[str, int]:
+    """Return a kubectl/Helm argument and the same duration in nanoseconds."""
     value = timeout.strip()
-    if value.isdigit():
-        return int(value)
-    for suffix, scale in (("s", 1), ("m", 60), ("h", 3600)):
-        if value.endswith(suffix) and value[: -len(suffix)].isdigit():
-            return int(value[: -len(suffix)]) * scale
-    return DEFAULT_API_TIMEOUT
+    unsigned = value.removeprefix("+")
+    if unsigned.isascii() and unsigned.isdigit():
+        value = unsigned = f"{unsigned}s"
+    invalid = HarnessError(f"invalid TIMEOUT {timeout!r}, expected a duration such as 300s or 1m30s")
+    overflow = HarnessError(f"invalid TIMEOUT {timeout!r}, exceeds the signed 64-bit nanosecond limit")
+    if not unsigned:
+        raise invalid
+    total = pos = 0
+    while pos < len(unsigned):
+        match = _COMPONENT.match(unsigned, pos)
+        if not match:
+            raise invalid
+        whole, fraction, suffix = match.groups("")
+        if not (whole or fraction) or suffix not in _UNIT_NS:
+            raise invalid
+        # Reject huge inputs before asking int() to convert them.
+        whole = whole.lstrip("0") or "0"
+        if len(whole) > 19:
+            raise overflow
+        unit = _UNIT_NS[suffix]
+        total += int(whole) * unit + _fraction_ns(fraction, unit)
+        if total > _MAX_DURATION_NS:
+            raise overflow
+        pos = match.end()
+    return value, total
+
+
+def timeout_seconds(timeout: str) -> float:
+    return _parse_duration(timeout)[1] / 10**9
+
+
+def duration_arg(timeout: str) -> str:
+    return _parse_duration(timeout)[0]
 
 
 def wait_for_api(settings: Settings) -> None:
@@ -130,21 +206,388 @@ def wait_for_api(settings: Settings) -> None:
             == 0
         ):
             return
-        time.sleep(2)
+        # Leave room for another probe inside a short budget: the cadence stays at two
+        # seconds while the wait has time to spare and tightens as the deadline nears.
+        remaining = deadline - time.monotonic()
+        time.sleep(min(2, max(0.05, remaining / 2)))
     raise HarnessError(f"the API server for {settings.kube_context} did not become reachable within {settings.timeout}")
+
+
+def _owned_cni_daemonsets(listing: str) -> set[str]:
+    """The expected CNI DaemonSets that own a pod in an API listing.
+
+    A pod's name says nothing about what created it, so only the ownerReferences decide:
+    a pod counts for a CNI only when a DaemonSet ownerReference names one of the expected
+    DaemonSets. A listing that cannot be parsed is an error, not "no pods": reading a
+    broken response as an empty cluster is how a second CNI lands on an existing one.
+    """
+    try:
+        items = json.loads(listing)["items"]
+    except (ValueError, KeyError, TypeError) as exc:
+        raise HarnessError("cannot parse the kube-system pods to pick a CNI") from exc
+    if not isinstance(items, list):
+        raise HarnessError("cannot parse the kube-system pods to pick a CNI")
+    owned: set[str] = set()
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        metadata = item.get("metadata")
+        if not isinstance(metadata, dict):
+            continue
+        owners = metadata.get("ownerReferences")
+        if not isinstance(owners, list):
+            continue
+        for owner in owners:
+            if not isinstance(owner, dict):
+                continue
+            name = owner.get("name")
+            if owner.get("kind") == "DaemonSet" and name in CNI_DAEMONSETS:
+                owned.add(str(name))
+    return owned
+
+
+def _kube_system_pods(settings: Settings) -> set[str]:
+    """The expected CNI DaemonSets that own a pod in kube-system.
+
+    The pod names alone cannot show what created them, so this reads the listing as
+    JSON and keeps a pod only when a DaemonSet with an expected name owns it. A listing
+    that fails or cannot be parsed is an error, not an empty list: reading "no CNI pods"
+    from a kubectl that could not talk to the API would install a second CNI on an
+    existing cluster, which is the one mistake this path must not make.
+    """
+    result = kube_result(settings, "-n", "kube-system", "get", "pods", "-o", "json")
+    if result.returncode != 0:
+        detail = ((result.stderr or "") or (result.stdout or "")).strip()
+        message = "cannot read the kube-system pods to pick a CNI"
+        raise HarnessError(f"{message}: {detail}" if detail else message)
+    return _owned_cni_daemonsets(result.stdout or "")
+
+
+def _kube_system_daemonsets(settings: Settings) -> set[str]:
+    """The expected CNI DaemonSets in kube-system.
+
+    The persistent half of the CNI evidence: a CNI whose pods are deleted, pending, or
+    never scheduled on a node that is not Ready still exists as a DaemonSet - Kind
+    creates kindnet as one, and the pinned Calico manifest creates calico-node as one.
+    Only the expected names count, matched exactly, so a DaemonSet such as
+    calico-node-debug is not evidence. A listing that fails is an error, not an empty
+    list, for the same reason the pod listing is.
+    """
+    result = kube_result(settings, "-n", "kube-system", "get", "daemonsets", "-o", "name")
+    if result.returncode != 0:
+        detail = ((result.stderr or "") or (result.stdout or "")).strip()
+        message = "cannot read the kube-system daemonsets to pick a CNI"
+        raise HarnessError(f"{message}: {detail}" if detail else message)
+    names: set[str] = set()
+    for line in (result.stdout or "").splitlines():
+        name = line.strip().rsplit("/", 1)[-1]
+        if name in CNI_DAEMONSETS:
+            names.add(name)
+    return names
+
+
+def _cni_evidence(settings: Settings) -> set[str]:
+    """Which expected CNI DaemonSets kube-system shows.
+
+    The result is the expected DaemonSets seen either as DaemonSets in kube-system or as
+    owners of a pod there; the pod's ownerReference has to name the DaemonSet, so an
+    unrelated workload is never evidence. Either lookup failing raises rather than
+    reporting an empty cluster: without both halves there is no way to tell an
+    interrupted bootstrap from a CNI whose pods are gone, and guessing "no CNI" is how a
+    second CNI lands on an existing cluster. Empty listings alone cannot rule out a CNI
+    installed in another namespace.
+    """
+    return _kube_system_pods(settings) | _kube_system_daemonsets(settings)
+
+
+def policy_cni_detected(settings: Settings) -> bool:
+    """Whether kube-system shows Calico or Cilium evidence."""
+    return bool(_cni_evidence(settings) & set(POLICY_CNI_DAEMONSETS))
+
+
+def warn_on_policy_cni(settings: Settings) -> None:
+    """Explain which CNI evidence was found and how to verify enforcement."""
+    try:
+        detected = policy_cni_detected(settings)
+    except HarnessError as exc:
+        warn(
+            f"cannot verify whether the cluster enforces NetworkPolicy ({exc}); "
+            "treat egress-denial results as unknown, not as isolation evidence"
+        )
+        return
+    if detected:
+        warn(
+            "Calico or Cilium resources detected. NetworkPolicy enforcement is unverified. "
+            "Use a curl probe pod to check allowed and denied traffic before recording isolation results."
+        )
+    else:
+        warn(
+            "No Calico or Cilium resources detected in kube-system. Kind's default kindnet ignores "
+            "NetworkPolicy. Record functional results only. For denial tests, create a cluster with "
+            "CNI=calico and verify enforcement with a curl probe pod."
+        )
+
+
+def load_kind_config(path: Path) -> dict:
+    """The Kind configuration at `path` as a mapping, or `HarnessError` when it is unusable."""
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise HarnessError(f"cannot read the Kind configuration at {path}: {exc}") from exc
+    except UnicodeDecodeError as exc:
+        raise HarnessError(f"cannot read the Kind configuration at {path} as UTF-8: {exc}") from exc
+    try:
+        data = yaml.safe_load(text)
+    except yaml.YAMLError as exc:
+        raise HarnessError(f"cannot parse the Kind configuration at {path}: {exc}") from exc
+    if data is None:
+        return {}
+    if not isinstance(data, dict):
+        raise HarnessError(f"the Kind configuration at {path} is not a mapping; expected a kind Cluster object")
+    return data
+
+
+def calico_kind_config(base: dict, source: Path) -> dict:
+    """The base config with the networking a Calico cluster needs, or `HarnessError` on conflict.
+
+    Other settings in `base` are preserved. A `networking` block that fights the pinned
+    Calico manifest - the default CNI left enabled, or a pod subnet the manifest's default
+    pool does not cover - is refused before anything is created, rather than discovered as
+    a timed-out wait or a cluster two CNIs disagree over. An absent `networking` block, or
+    absent keys within it, are filled in; `podSubnet` already set to the pool is kept.
+    """
+    networking = base.get("networking")
+    if networking is None:
+        networking = {}
+    if not isinstance(networking, dict):
+        raise HarnessError(
+            f"the Kind configuration at {source} sets `networking` to a non-mapping value; "
+            "expected `disableDefaultCNI` and `podSubnet`"
+        )
+    disable = networking.get("disableDefaultCNI")
+    if disable is not None and disable is not True:
+        raise HarnessError(
+            f"the Kind configuration at {source} sets networking.disableDefaultCNI to {disable!r} "
+            "but CNI=calico was requested; set it to true (or drop it and let the harness set it), "
+            "or use CNI=kindnet"
+        )
+    subnet = networking.get("podSubnet")
+    if subnet is not None and str(subnet) != KIND_CALICO_POOL:
+        raise HarnessError(
+            f"the Kind configuration at {source} sets networking.podSubnet to {subnet!r}, but the pinned "
+            f"Calico manifest pools {KIND_CALICO_POOL}; set podSubnet to {KIND_CALICO_POOL} "
+            "(or drop it and let the harness set it)"
+        )
+    # Have Kind mark the nodes at registration, before even our first API
+    # request can fail. The marker belongs to this cluster, not its reusable name.
+    nodes = base.get("nodes")
+    if nodes is None or nodes == []:
+        nodes = [{"role": "control-plane"}]
+    if not isinstance(nodes, list):
+        raise HarnessError(f"expected a list of nodes in the Kind configuration at {source}")
+    marked = []
+    for node in nodes:
+        if not isinstance(node, dict) or not isinstance(node.get("labels", {}), dict):
+            raise HarnessError(f"invalid node or labels in the Kind configuration at {source}")
+        labels = node.get("labels", {})
+        if labels.get(CALICO_BOOTSTRAP, "pending") != "pending":
+            raise HarnessError(f"conflicting {CALICO_BOOTSTRAP} label in the Kind configuration at {source}")
+        marked.append({**node, "labels": {**labels, CALICO_BOOTSTRAP: "pending"}})
+    effective = {**base, "nodes": marked}
+    effective["networking"] = {**networking, "disableDefaultCNI": True, "podSubnet": KIND_CALICO_POOL}
+    return effective
+
+
+def default_cni_disabled(config: dict) -> bool:
+    """Whether the effective config disables Kind's default CNI."""
+    networking = config.get("networking")
+    return isinstance(networking, dict) and networking.get("disableDefaultCNI") is True
+
+
+def _write_temp_kind_config(config: dict) -> Path:
+    """The effective config written to a temporary file for `kind create cluster --config`.
+
+    A file that was written and closed is left in place for `create` to remove once Kind
+    has run. If writing or closing the file fails, it is removed and the failure propagates.
+    """
+    path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", prefix="k8s-tests-kind-", suffix=".yaml", delete=False, encoding="utf-8"
+        ) as handle:
+            path = Path(handle.name)
+            yaml.safe_dump(config, handle)
+            return path
+    except BaseException:
+        if path is not None:
+            # The write or close failure is what the caller needs; an unlink problem must not hide it.
+            with contextlib.suppress(OSError):
+                path.unlink(missing_ok=True)
+        raise
+
+
+def require_kind_context(settings: Settings) -> None:
+    """Allow aliases only when the API server and CA match Kind's own kubeconfig."""
+    # The output contains client keys. Suppress it on command and parse failures.
+    result = run(
+        [settings.kind, "get", "kubeconfig", "--name", settings.kind_cluster],
+        env=kind_environment(settings),
+        capture=True,
+        check=False,
+    )
+    if result.returncode:
+        raise HarnessError(f"cannot get kubeconfig for Kind cluster {settings.kind_cluster}")
+    try:
+        cluster = yaml.safe_load(result.stdout or "")["clusters"][0]["cluster"]
+        server = cluster["server"]
+        ca = cluster["certificate-authority-data"]
+    except (yaml.YAMLError, KeyError, IndexError, TypeError):
+        raise HarnessError(f"cannot identify Kind cluster {settings.kind_cluster} from its kubeconfig") from None
+    identity = kube(
+        settings,
+        "config",
+        "view",
+        "--minify",
+        "--flatten",
+        "--raw",
+        "-o",
+        r'jsonpath={.clusters[0].cluster.server}{"\n"}{.clusters[0].cluster.certificate-authority-data}',
+        capture=True,
+    )
+    if not server or not ca or identity.splitlines() != [server, ca]:
+        raise HarnessError(
+            f"context {settings.kube_context} does not match Kind cluster {settings.kind_cluster}. "
+            "Check KUBE_CONTEXT and KIND_CLUSTER."
+        )
+
+
+def _node_ready_condition(item: object) -> str | None:
+    """The `Ready` condition status of one node from an API listing, or None when it does not carry one."""
+    if not isinstance(item, dict):
+        return None
+    status = item.get("status")
+    if not isinstance(status, dict):
+        return None
+    conditions = status.get("conditions")
+    if not isinstance(conditions, list):
+        return None
+    for condition in conditions:
+        if isinstance(condition, dict) and condition.get("type") == "Ready":
+            value = condition.get("status")
+            return value if isinstance(value, str) else None
+    return None
+
+
+def _require_pending_bootstrap(settings: Settings, legacy_pending: bool) -> None:
+    """Only resume on an explicitly marked cluster with all nodes reporting Ready=False."""
+    listing = kube(settings, "get", "nodes", "-o", "json", capture=True)
+    try:
+        items = json.loads(listing)["items"]
+    except (ValueError, KeyError, TypeError):
+        items = None
+    if not isinstance(items, list) or not items or not all(_node_ready_condition(node) == "False" for node in items):
+        raise HarnessError("cannot resume Calico bootstrap unless every node explicitly reports NotReady (Ready=False)")
+    if not legacy_pending:
+        for node in items:
+            metadata = node.get("metadata")
+            labels = metadata.get("labels") if isinstance(metadata, dict) else None
+            if not isinstance(labels, dict) or labels.get(CALICO_BOOTSTRAP) != "pending":
+                raise HarnessError(
+                    f"cannot verify an interrupted Calico bootstrap on {settings.kind_cluster}. "
+                    "Refusing to install a second CNI. Recreate the cluster with CNI=calico."
+                )
+
+
+def ensure_calico(settings: Settings) -> None:
+    """Apply only to an identified Calico cluster or a marked bootstrap, including on first creation."""
+    timeout = duration_arg(settings.timeout)
+    require_kind_context(settings)
+    evidence = _cni_evidence(settings)
+    kindnet = KINDNET_DAEMONSET in evidence
+    calico = CALICO_DAEMONSET in evidence
+    other = sorted(evidence & set(POLICY_CNI_DAEMONSETS) - {CALICO_DAEMONSET})
+    if other:
+        raise HarnessError(
+            f"CNI=calico was requested but Kind cluster {settings.kind_cluster} already exists with "
+            f"a non-Calico policy CNI ({', '.join(other)}); a Kind cluster cannot switch CNI after creation. "
+            "Run 'k8s-tests down' and create it again with CNI=calico."
+        )
+    if calico and kindnet:
+        raise HarnessError(
+            f"CNI=calico was requested but Kind cluster {settings.kind_cluster} already exists with both "
+            "the kindnet and the Calico CNI; a Kind cluster cannot carry or switch CNIs in place. "
+            "Run 'k8s-tests down' and create it again with CNI=calico."
+        )
+    if kindnet:
+        raise HarnessError(
+            f"CNI=calico was requested but Kind cluster {settings.kind_cluster} already exists and was "
+            "created without it; a Kind cluster cannot switch CNI after creation. "
+            "Run 'k8s-tests down' and create it again with CNI=calico."
+        )
+    # Also accept the namespace annotation left by earlier harness versions.
+    marker = kube(
+        settings,
+        "get",
+        "namespace",
+        "kube-system",
+        "-o",
+        f'go-template={{{{with .metadata.annotations}}}}{{{{index . "{CALICO_BOOTSTRAP}"}}}}{{{{end}}}}',
+        capture=True,
+    )
+    if not calico:
+        _require_pending_bootstrap(settings, marker == "pending")
+    info(f"applying the pinned Calico manifest ({CALICO_MANIFEST})")
+    kube(settings, "apply", "-f", CALICO_MANIFEST)
+    info("waiting for the Calico node rollout")
+    kube(
+        settings,
+        "-n",
+        "kube-system",
+        "rollout",
+        "status",
+        "daemonset/calico-node",
+        f"--timeout={timeout}",
+    )
+    kube(settings, "label", "nodes", "-l", f"{CALICO_BOOTSTRAP}=pending", f"{CALICO_BOOTSTRAP}-")
+    if marker == "pending":
+        kube(settings, "annotate", "namespace", "kube-system", f"{CALICO_BOOTSTRAP}-")
 
 
 def create(settings: Settings) -> None:
     """Create the Kind cluster (idempotent), wake its nodes up, and wait for them."""
+    # Refuse an invalid TIMEOUT before Kind runs, so a corrected retry creates the
+    # cluster instead of finding one stranded without a CNI by this run.
+    duration_arg(settings.timeout)
     require_tool(settings.kind, "install kind, or set KIND to its path")
     require_tool(settings.kubectl, "install kubectl, or set KUBECTL to its path")
 
     if settings.kind_cluster in clusters(settings):
         info(f"Kind cluster {settings.kind_cluster} already exists")
     else:
-        config = resources.resolve(settings.kind_config, resources.kind_config())
-        if not config.is_file():
-            raise HarnessError(f"no Kind configuration at {config}; set KIND_CONFIG to one")
+        base_path = resources.resolve(settings.kind_config, resources.kind_config())
+        if not base_path.is_file():
+            raise HarnessError(f"no Kind configuration at {base_path}; set KIND_CONFIG to one")
+        base = load_kind_config(base_path)
+        temporary: Path | None = None
+        if settings.cni == "calico":
+            # The pinned Calico manifest needs the default CNI off and the pod subnet it
+            # pools from; the shipped config has neither, so the effective config is built
+            # in code instead of shipped as a second file to drift out of step.
+            effective = calico_kind_config(base, base_path)
+            if effective != base:
+                temporary = _write_temp_kind_config(effective)
+                config = temporary
+            else:
+                config = base_path
+            info("CNI=calico: creating the cluster without the default CNI")
+        else:
+            effective = base
+            config = base_path
+            if default_cni_disabled(effective):
+                warn(
+                    "the effective Kind configuration disables the default CNI but CNI is not 'calico'; "
+                    "no CNI will be installed and the nodes will not become Ready"
+                )
         command: list[object] = [
             settings.kind,
             "create",
@@ -157,12 +600,25 @@ def create(settings: Settings) -> None:
         if settings.kind_node_image:
             command += ["--image", settings.kind_node_image]
         info(f"creating Kind cluster {settings.kind_cluster}")
-        run([*command, "--wait", "5m"], env=kind_environment(settings))
+        # A cluster without a CNI never becomes Ready, so Kind's own readiness wait can
+        # only time out; Calico is applied right after the API answers and the nodes are
+        # waited on after that. The wait comes from what the effective config says, not
+        # from which file was picked.
+        wait = "0s" if default_cni_disabled(effective) else "5m"
+        try:
+            run([*command, "--wait", wait], env=kind_environment(settings))
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
 
     start_nodes(settings)
     start_registry(settings)
+    info(f"waiting for the API server on context {settings.kube_context}")
     wait_for_api(settings)
-    kube(settings, "wait", "--for=condition=Ready", "nodes", "--all", f"--timeout={settings.timeout}")
+    if settings.cni == "calico":
+        ensure_calico(settings)
+    kube(settings, "wait", "--for=condition=Ready", "nodes", "--all", f"--timeout={duration_arg(settings.timeout)}")
+    warn_on_policy_cni(settings)
     info(f"Kind cluster {settings.kind_cluster} is ready on context {settings.kube_context}")
 
 
@@ -209,19 +665,34 @@ def status(settings: Settings) -> None:
 
 
 __all__ = [
+    "CALICO_DAEMONSET",
+    "CALICO_MANIFEST",
+    "CILIUM_DAEMONSET",
+    "CNI_DAEMONSETS",
     "DEFAULT_API_TIMEOUT",
+    "KINDNET_DAEMONSET",
+    "KIND_CALICO_POOL",
     "NODE_LABEL",
+    "POLICY_CNI_DAEMONSETS",
+    "calico_kind_config",
     "clusters",
     "create",
+    "default_cni_disabled",
     "delete",
+    "duration_arg",
+    "ensure_calico",
     "kind_environment",
     "kube",
     "kube_result",
+    "load_kind_config",
     "logs",
     "node_containers",
+    "policy_cni_detected",
+    "require_kind_context",
     "start_nodes",
     "start_registry",
     "status",
     "timeout_seconds",
     "wait_for_api",
+    "warn_on_policy_cni",
 ]

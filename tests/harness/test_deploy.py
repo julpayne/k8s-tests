@@ -378,3 +378,36 @@ def test_the_record_names_the_images_that_run():
     assert "ATIF_IMG=localhost/evalhub/community-atif:dev" in lines
     # an image the run did not name is not recorded as if it were in use
     assert not any(line.startswith("LMES_IMG=") for line in lines)
+
+
+# --- TIMEOUT is refused before anything is applied ---
+
+
+def explode(*args, **kwargs):
+    raise AssertionError("nothing may be applied")
+
+
+def test_the_deploy_refuses_an_invalid_timeout_before_touching_the_cluster(monkeypatch):
+    monkeypatch.setattr(deploy, "keep_used_images", explode)
+    monkeypatch.setattr(deploy, "ensure_namespace", explode)
+    monkeypatch.setattr(deploy, "apply_external_crds", explode)
+    with pytest.raises(HarnessError, match="TIMEOUT"):
+        deploy.deploy(Settings(timeout="1m 30s"))
+
+
+def test_apply_external_crds_refuses_an_invalid_timeout_before_applying(monkeypatch):
+    monkeypatch.setattr(deploy, "operator_repo", explode)
+    with pytest.raises(HarnessError, match="TIMEOUT"):
+        deploy.apply_external_crds(Settings(timeout="1m 30s"))
+
+
+def test_deploy_modular_refuses_an_invalid_timeout_before_applying(monkeypatch, tmp_path):
+    monkeypatch.setattr(deploy, "render_module_operator", explode)
+    with pytest.raises(HarnessError, match="TIMEOUT"):
+        deploy.deploy_modular(Settings(timeout="1m 30s"), tmp_path)
+
+
+def test_deploy_single_refuses_an_invalid_timeout_before_applying(monkeypatch, tmp_path):
+    monkeypatch.setattr(deploy, "ensure_tls_secrets", explode)
+    with pytest.raises(HarnessError, match="TIMEOUT"):
+        deploy.deploy_single(Settings(timeout="1m 30s"), tmp_path)

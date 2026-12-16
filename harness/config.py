@@ -44,6 +44,15 @@ DEFAULT_IMAGE_TAG = "dev"
 DEFAULT_REGISTRY_PORT = "5005"
 DEFAULT_IMAGES_ENV_FILE = "reports/images.env"
 
+# OpenShell gateway pins. The chart and the Go SDK are pinned to the same version;
+# the Agent Sandbox manifest is pinned to an explicit release, never
+# `releases/latest/download`, so installing it twice does the same thing twice.
+DEFAULT_OPENSHELL_CHART = "oci://quay.io/ai-openshell/charts/openshell"
+DEFAULT_OPENSHELL_CHART_VERSION = "0.1.12"
+DEFAULT_AGENT_SANDBOX_MANIFEST = (
+    "https://github.com/kubernetes-sigs/agent-sandbox/releases/download/v1.0.14/sandbox.yaml"
+)
+
 KEEP_RESOURCES_VAR = "KEEP_RESOURCES"
 
 # The images `images-all` records and `deploy-registry` reads back.
@@ -415,6 +424,64 @@ SETTINGS: tuple[Setting, ...] = (
         default="1",
         help="images-all enables the certs.d registry config on a node created without it instead of refusing",
     ),
+    Setting(
+        field="openshell",
+        envvar="OPENSHELL",
+        default="",
+        kind="flag",
+        help="install the OpenShell gateway and the Agent Sandbox controller after the operators in `up`",
+    ),
+    Setting(
+        field="openshell_namespace",
+        envvar="OPENSHELL_NAMESPACE",
+        default="openshell",
+        help="sandbox namespace the gateway is installed into (workspaceMode=shared)",
+    ),
+    Setting(
+        field="openshell_release",
+        envvar="OPENSHELL_RELEASE",
+        default="openshell",
+        help="Helm release name for the OpenShell gateway",
+    ),
+    Setting(
+        field="openshell_chart",
+        envvar="OPENSHELL_CHART",
+        default=DEFAULT_OPENSHELL_CHART,
+        help="OCI chart the OpenShell gateway is installed from",
+    ),
+    Setting(
+        field="openshell_chart_version",
+        envvar="OPENSHELL_CHART_VERSION",
+        default=DEFAULT_OPENSHELL_CHART_VERSION,
+        help="chart version to install; the gateway and the Go SDK are pinned to it",
+    ),
+    Setting(
+        field="openshell_allow_unauthenticated",
+        envvar="OPENSHELL_ALLOW_UNAUTHENTICATED",
+        default="true",
+        help=(
+            "true lets a Kind cluster with no OIDC provider accept unauthenticated clients; "
+            "false makes the gateway check each client's credential, which the harness does not "
+            "configure or document (obtain one from the OpenShell chart or its upstream docs)"
+        ),
+    ),
+    Setting(
+        field="agent_sandbox_manifest",
+        envvar="AGENT_SANDBOX_MANIFEST",
+        default=DEFAULT_AGENT_SANDBOX_MANIFEST,
+        help="Agent Sandbox manifest `openshell` applies first; a pinned release, never latest/download",
+    ),
+    Setting(
+        field="cni",
+        envvar="CNI",
+        default="kindnet",
+        kind="choice",
+        choices=("kindnet", "calico"),
+        help=(
+            "CNI the Kind cluster runs: kindnet (default; NetworkPolicy is not enforced) or "
+            "calico (pinned, verify enforcement with a traffic probe)"
+        ),
+    ),
 )
 
 
@@ -479,6 +546,14 @@ class Settings:
     skip_build: bool = False
     remove_after_push: bool = False
     patch_containerd: str = "1"
+    openshell: bool = False
+    openshell_namespace: str = "openshell"
+    openshell_release: str = "openshell"
+    openshell_chart: str = DEFAULT_OPENSHELL_CHART
+    openshell_chart_version: str = DEFAULT_OPENSHELL_CHART_VERSION
+    openshell_allow_unauthenticated: str = "true"
+    agent_sandbox_manifest: str = DEFAULT_AGENT_SANDBOX_MANIFEST
+    cni: str = "kindnet"
     keep_resources: bool = False
     #: The settings a flag or variable actually named, so the image record only fills gaps.
     explicit: frozenset[str] = field(default_factory=frozenset)
@@ -636,8 +711,11 @@ def is_deployed_record(path: Path) -> bool:
 
 
 __all__ = [
+    "DEFAULT_AGENT_SANDBOX_MANIFEST",
     "DEFAULT_IMAGES_ENV_FILE",
     "DEFAULT_IMAGE_TAG",
+    "DEFAULT_OPENSHELL_CHART",
+    "DEFAULT_OPENSHELL_CHART_VERSION",
     "DEFAULT_REGISTRY_PORT",
     "DEFAULT_TRUSTYAI_SERVICE_IMG",
     "IMAGE_RECORD_VARS",

@@ -26,6 +26,9 @@ def test_help_lists_every_command(runner):
         "up-registry",
         "down",
         "cluster",
+        "openshell",
+        "openshell-status",
+        "openshell-uninstall",
         "images",
         "images-all",
         "load",
@@ -98,6 +101,13 @@ def test_a_setting_works_before_and_after_the_command(runner, monkeypatch):
     assert invoke(runner, "--namespace", "before", "cluster").exit_code == 0
     assert invoke(runner, "cluster", "--namespace", "after").exit_code == 0
     assert [settings.namespace for settings in seen] == ["before", "after"]
+
+
+def test_a_command_level_choice_rejects_an_invalid_value(runner):
+    for arguments in (("cluster", "--cni", "typo"), ("--cni", "typo", "cluster")):
+        result = invoke(runner, *arguments)
+        assert result.exit_code != 0
+        assert "Invalid value" in result.output
 
 
 def test_up_runs_every_step_in_order(runner, monkeypatch):

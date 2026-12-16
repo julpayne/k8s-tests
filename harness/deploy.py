@@ -19,7 +19,7 @@ from kubernetes.client.exceptions import ApiException
 
 from harness import arch
 from harness.arch import operator_repo
-from harness.cluster import kube, kube_result
+from harness.cluster import duration_arg, kube, kube_result
 from harness.config import (
     IMAGE_RECORD_VARS,
     IMAGES_ENV_DEPLOYED_MARKER,
@@ -138,6 +138,8 @@ def apply_external_crds(settings: Settings) -> None:
     server: it is applied only for a run whose operators still watch the kind, which is
     what `crd_entries` and `report_serving_crd` decide.
     """
+    # Refuse an invalid TIMEOUT before any namespace or CRD is applied.
+    duration_arg(settings.timeout)
     directory = operator_repo(settings) / "tests" / "crds"
     if not directory.is_dir():
         raise HarnessError(f"missing {directory} (external CRD stand-ins)")
@@ -155,7 +157,7 @@ def apply_external_crds(settings: Settings) -> None:
             "wait",
             "--for=condition=Established",
             f"crd/{name}",
-            f"--timeout={settings.timeout}",
+            f"--timeout={duration_arg(settings.timeout)}",
             capture=True,
         )
 
@@ -330,6 +332,7 @@ def bring_up(settings: Settings) -> None:
 
 def deploy_modular(settings: Settings, workdir: Path) -> None:
     """Render the module operator from a copy of its config tree, with this run's images."""
+    duration_arg(settings.timeout)  # refuse an invalid TIMEOUT before this applies anything
     render_module_operator(settings, workdir)
     info(f"deploying the module operator ({settings.module_img}) with workload image {settings.workload_img}")
     announce_operands(settings, "the workload operator")
@@ -344,7 +347,7 @@ def deploy_modular(settings: Settings, workdir: Path) -> None:
         "rollout",
         "status",
         f"deployment/{MODULE_OPERATOR_DEPLOYMENT}",
-        f"--timeout={settings.timeout}",
+        f"--timeout={duration_arg(settings.timeout)}",
     )
     seed_prometheus(settings)
     ensure_tls_secrets(settings, workdir)
@@ -410,6 +413,7 @@ def warn_on_moving_pins(settings: Settings) -> str:
 
 def deploy_single(settings: Settings, workdir: Path) -> None:
     """Render the pre-module checkout's own overlay, with this run's images."""
+    duration_arg(settings.timeout)  # refuse an invalid TIMEOUT before this applies anything
     # The operator mounts the webhook certificate, so the Secret has to exist before the
     # pod is scheduled; the modular layout has the module operator come up first instead.
     ensure_tls_secrets(settings, workdir)
@@ -426,12 +430,14 @@ def deploy_single(settings: Settings, workdir: Path) -> None:
         "rollout",
         "status",
         f"deployment/{WORKLOAD_OPERATOR_DEPLOYMENT}",
-        f"--timeout={settings.timeout}",
+        f"--timeout={duration_arg(settings.timeout)}",
     )
 
 
 def deploy(settings: Settings, *, next_step: bool = True) -> None:
     """Deploy the layout the checkout has, and wait for the operator it runs."""
+    # Refuse an invalid TIMEOUT before the namespace, the CRDs or the image record change.
+    duration_arg(settings.timeout)
     arch.require_operator_repo(settings)
     kept = keep_used_images(settings)
     layout = arch.operator_arch(settings)
