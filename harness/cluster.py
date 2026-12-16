@@ -2,12 +2,11 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
-import re
 import subprocess
 import tempfile
 import time
-from decimal import Decimal, localcontext
 from pathlib import Path
 
 import yaml
@@ -32,8 +31,17 @@ KIND_CALICO_POOL = "192.168.0.0/16"
 # the same CNI every time.
 CALICO_MANIFEST = "https://raw.githubusercontent.com/projectcalico/calico/v3.29.1/manifests/calico.yaml"
 
-# Installation evidence only. A traffic probe is needed to verify enforcement.
-POLICY_CNI_MARKERS = ("calico-node", "cilium")
+# Installation evidence only. A traffic probe is needed to verify enforcement. The only
+# CNIs the harness knows are Kind's kindnet DaemonSet, Calico's calico-node DaemonSet
+# (created by the pinned manifest) and Cilium's cilium DaemonSet. Evidence is matched
+# against these names exactly; a pod counts only when a DaemonSet with one of these names
+# owns it in the pod's ownerReferences, so an unrelated workload in kube-system cannot
+# sway the decision.
+KINDNET_DAEMONSET = "kindnet"
+CALICO_DAEMONSET = "calico-node"
+CILIUM_DAEMONSET = "cilium"
+CNI_DAEMONSETS = (KINDNET_DAEMONSET, CALICO_DAEMONSET, CILIUM_DAEMONSET)
+POLICY_CNI_DAEMONSETS = (CALICO_DAEMONSET, CILIUM_DAEMONSET)
 CALICO_BOOTSTRAP = "k8s-tests.trustyai.org/calico-bootstrap"
 
 
@@ -127,9 +135,132 @@ def start_registry(settings: Settings) -> None:
         start_container(settings, name)
 
 
-_DURATION_PART = re.compile(r"([0-9]+(?:\.[0-9]*)?|\.[0-9]+)(ns|us|µs|μs|ms|s|m|h)")
+_DIGITS = frozenset("0123456789")
 _UNIT_NS = {"ns": 1, "us": 1000, "µs": 1000, "μs": 1000, "ms": 10**6, "s": 10**9, "m": 60 * 10**9, "h": 3600 * 10**9}
+# time.ParseDuration accepts at most math.MaxInt64 nanoseconds for a nonnegative duration.
 _MAX_DURATION_NS = 2**63 - 1
+# The bound Go's own accumulation compares against before the final int64 check.
+_HALF_UINT64 = 1 << 63
+_HALF_UINT64_MINOR = _HALF_UINT64 // 10
+
+
+def _go_leading_int(value: str, pos: int) -> tuple[int, int] | None:
+    """Go's leadingInt: consume [0-9]* into a uint64 bounded at 1<<63.
+
+    Returns (integer, next position), or None when Go reports an overflow.
+    """
+    integer = 0
+    index = pos
+    while index < len(value) and value[index] in _DIGITS:
+        if integer > _HALF_UINT64_MINOR:
+            return None
+        integer = integer * 10 + (ord(value[index]) - ord("0"))
+        if integer > _HALF_UINT64:
+            return None
+        index += 1
+    return integer, index
+
+
+def _go_leading_fraction(value: str, pos: int) -> tuple[int, float, int]:
+    """Go's leadingFraction: consume [0-9]*, stopping accumulation on overflow.
+
+    Returns (fraction, scale, next position). Like Go, an overflowing fraction
+    keeps consuming digits without growing the value, instead of failing.
+    """
+    fraction = 0
+    scale = 1.0
+    index = pos
+    overflow = False
+    while index < len(value) and value[index] in _DIGITS:
+        digit = ord(value[index]) - ord("0")
+        if overflow:
+            index += 1
+            continue
+        if fraction > (_HALF_UINT64 - 1) // 10:
+            overflow = True
+            index += 1
+            continue
+        y = fraction * 10 + digit
+        if y > _HALF_UINT64:
+            overflow = True
+            index += 1
+            continue
+        fraction = y
+        scale *= 10.0
+        index += 1
+    return fraction, scale, index
+
+
+def _duration_total_ns(timeout: str) -> int:
+    """Validate a nonnegative Go duration the way time.ParseDuration reads it.
+
+    Go accumulates each component as a uint64, adds the fractional part via a
+    float64 conversion, and refuses a positive total above math.MaxInt64. The
+    Python-side validation mirrors that arithmetic exactly - rather than exact
+    Decimal math - so a TIMEOUT this accepts is always safe for kubectl and
+    Helm, including the exact signed 64-bit maximum nanoseconds.
+    """
+    value = timeout.strip()
+    if value.startswith("-"):
+        raise HarnessError(f"invalid TIMEOUT {timeout!r}, a leading '-' is not allowed")
+    if value.startswith("+"):
+        value = value[1:]
+    if value.isascii() and value.isdigit():
+        # Go requires a unit, so bare seconds are read as integer seconds.
+        value += "s"
+    if not value:
+        raise HarnessError(f"invalid TIMEOUT {timeout!r}, expected a duration such as 300s or 1m30s")
+
+    def overflow() -> HarnessError:
+        return HarnessError(f"invalid TIMEOUT {timeout!r}, exceeds the signed 64-bit nanosecond limit")
+
+    total = 0
+    pos = 0
+    end = len(value)
+    while pos < end:
+        if value[pos] != "." and value[pos] not in _DIGITS:
+            raise HarnessError(f"invalid TIMEOUT {timeout!r}, expected a duration such as 300s or 1m30s")
+        start = pos
+        parsed = _go_leading_int(value, pos)
+        if parsed is None:
+            raise overflow()
+        integer, pos = parsed
+        whole_digits = pos != start
+        fraction = 0
+        scale = 1.0
+        if pos < end and value[pos] == ".":
+            pos += 1
+            fraction_start = pos
+            fraction, scale, pos = _go_leading_fraction(value, pos)
+            fraction_digits = pos != fraction_start
+        else:
+            fraction_digits = False
+        if not whole_digits and not fraction_digits:
+            raise HarnessError(f"invalid TIMEOUT {timeout!r}, expected a duration such as 300s or 1m30s")
+        unit_start = pos
+        while pos < end and value[pos] != "." and value[pos] not in _DIGITS:
+            pos += 1
+        if unit_start == pos:
+            raise HarnessError(f"invalid TIMEOUT {timeout!r}, missing unit in duration")
+        unit_text = value[unit_start:pos]
+        unit = _UNIT_NS.get(unit_text)
+        if unit is None:
+            raise HarnessError(f"invalid TIMEOUT {timeout!r}, unknown unit {unit_text!r} in duration")
+        if integer > _HALF_UINT64 // unit:
+            raise overflow()
+        integer *= unit
+        if fraction:
+            # float64 is what Go uses for the fractional part of a component.
+            integer += int(float(fraction) * (float(unit) / scale))
+            if integer > _HALF_UINT64:
+                raise overflow()
+        total += integer
+        if total > _HALF_UINT64:
+            raise overflow()
+    if total > _MAX_DURATION_NS:
+        # The final signed 64-bit check Go applies to nonnegative durations.
+        raise overflow()
+    return total
 
 
 def timeout_seconds(timeout: str) -> float:
@@ -138,26 +269,7 @@ def timeout_seconds(timeout: str) -> float:
     Go durations allow one leading `+`, and kubectl and Helm accept it, so the shared
     parser does too; a leading `-` is still refused, and so is a second sign.
     """
-    value = timeout.strip()
-    if value.startswith("+"):
-        value = value[1:]
-    if value.isascii() and value.isdigit():
-        value += "s"
-    offset = 0
-    # Go truncates each component to nanoseconds. Floats cannot distinguish
-    # adjacent nanoseconds at the signed 64-bit limit.
-    total = 0
-    with localcontext() as context:
-        context.prec = len(value) + 13  # at most 13 digits in a unit multiplier
-        while part := _DURATION_PART.match(value, offset):
-            nanos = Decimal(part[1]) * _UNIT_NS[part[2]]
-            if nanos >= _MAX_DURATION_NS - total + 1:
-                raise HarnessError(f"invalid TIMEOUT {timeout!r}, exceeds the signed 64-bit nanosecond limit")
-            total += int(nanos)
-            offset = part.end()
-    if not offset or offset != len(value):
-        raise HarnessError(f"invalid TIMEOUT {timeout!r}, expected a duration such as 300s or 1m30s")
-    return total / 10**9
+    return _duration_total_ns(timeout) / 10**9
 
 
 def duration_arg(timeout: str) -> str:
@@ -168,10 +280,12 @@ def duration_arg(timeout: str) -> str:
     bare `300` is "missing unit in duration". Normalize bare values to `<n>s`
     before any command runs, so both spellings mean the same thing everywhere;
     suffixed durations such as `20s` and `1m30s` are passed through unchanged,
-    as is a leading `+`, which Go durations allow.
+    as is a leading `+`, which Go durations allow. Suffixes are safe to pass
+    through because the validation mirrors Go's own arithmetic, so a TIMEOUT it
+    accepts parses identically under kubectl and Helm.
     """
     value = timeout.strip()
-    timeout_seconds(value)  # refuse an invalid TIMEOUT before any command runs
+    _duration_total_ns(value)  # refuse an invalid TIMEOUT before any command runs
     bare = value[1:] if value.startswith("+") else value
     if bare.isascii() and bare.isdigit():
         return f"{bare}s"
@@ -195,53 +309,96 @@ def wait_for_api(settings: Settings) -> None:
     raise HarnessError(f"the API server for {settings.kube_context} did not become reachable within {settings.timeout}")
 
 
-def _kube_system_pods(settings: Settings) -> str:
-    """The names of the pods in kube-system.
+def _owned_cni_daemonsets(listing: str) -> set[str]:
+    """The expected CNI DaemonSets that own a pod in an API listing.
 
-    A listing that fails is an error, not an empty list: reading "no CNI pods" from a
-    kubectl that could not talk to the API would install a second CNI on an existing
-    cluster, which is the one mistake this path must not make.
+    A pod's name says nothing about what created it, so only the ownerReferences decide:
+    a pod counts for a CNI only when a DaemonSet ownerReference names one of the expected
+    DaemonSets. A listing that cannot be parsed is an error, not "no pods": reading a
+    broken response as an empty cluster is how a second CNI lands on an existing one.
     """
-    result = kube_result(settings, "-n", "kube-system", "get", "pods", "-o", "name")
+    try:
+        items = json.loads(listing)["items"]
+    except (ValueError, KeyError, TypeError) as exc:
+        raise HarnessError("cannot parse the kube-system pods to pick a CNI") from exc
+    if not isinstance(items, list):
+        raise HarnessError("cannot parse the kube-system pods to pick a CNI")
+    owned: set[str] = set()
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        metadata = item.get("metadata")
+        if not isinstance(metadata, dict):
+            continue
+        owners = metadata.get("ownerReferences")
+        if not isinstance(owners, list):
+            continue
+        for owner in owners:
+            if not isinstance(owner, dict):
+                continue
+            name = owner.get("name")
+            if owner.get("kind") == "DaemonSet" and name in CNI_DAEMONSETS:
+                owned.add(str(name))
+    return owned
+
+
+def _kube_system_pods(settings: Settings) -> set[str]:
+    """The expected CNI DaemonSets that own a pod in kube-system.
+
+    The pod names alone cannot show what created them, so this reads the listing as
+    JSON and keeps a pod only when a DaemonSet with an expected name owns it. A listing
+    that fails or cannot be parsed is an error, not an empty list: reading "no CNI pods"
+    from a kubectl that could not talk to the API would install a second CNI on an
+    existing cluster, which is the one mistake this path must not make.
+    """
+    result = kube_result(settings, "-n", "kube-system", "get", "pods", "-o", "json")
     if result.returncode != 0:
         detail = ((result.stderr or "") or (result.stdout or "")).strip()
         message = "cannot read the kube-system pods to pick a CNI"
         raise HarnessError(f"{message}: {detail}" if detail else message)
-    return (result.stdout or "").strip()
+    return _owned_cni_daemonsets(result.stdout or "")
 
 
-def _kube_system_daemonsets(settings: Settings) -> str:
-    """The names of the DaemonSets in kube-system.
+def _kube_system_daemonsets(settings: Settings) -> set[str]:
+    """The expected CNI DaemonSets in kube-system.
 
     The persistent half of the CNI evidence: a CNI whose pods are deleted, pending, or
     never scheduled on a node that is not Ready still exists as a DaemonSet - Kind
     creates kindnet as one, and the pinned Calico manifest creates calico-node as one.
-    A listing that fails is an error, not an empty list, for the same reason the pod
-    listing is.
+    Only the expected names count, matched exactly, so a DaemonSet such as
+    calico-node-debug is not evidence. A listing that fails is an error, not an empty
+    list, for the same reason the pod listing is.
     """
     result = kube_result(settings, "-n", "kube-system", "get", "daemonsets", "-o", "name")
     if result.returncode != 0:
         detail = ((result.stderr or "") or (result.stdout or "")).strip()
         message = "cannot read the kube-system daemonsets to pick a CNI"
         raise HarnessError(f"{message}: {detail}" if detail else message)
-    return (result.stdout or "").strip()
+    names: set[str] = set()
+    for line in (result.stdout or "").splitlines():
+        name = line.strip().rsplit("/", 1)[-1]
+        if name in CNI_DAEMONSETS:
+            names.add(name)
+    return names
 
 
-def _cni_evidence(settings: Settings) -> str:
-    """Pod and DaemonSet names in kube-system: which CNI a cluster carries, if any.
+def _cni_evidence(settings: Settings) -> set[str]:
+    """Which expected CNI DaemonSets kube-system shows.
 
-    Either lookup failing raises rather than reporting an empty cluster: without both
-    halves there is no way to tell an interrupted bootstrap from a CNI whose pods are
-    gone, and guessing "no CNI" is how a second CNI lands on an existing cluster.
-    Empty listings alone cannot rule out a CNI installed in another namespace.
+    The result is the expected DaemonSets seen either as DaemonSets in kube-system or as
+    owners of a pod there; the pod's ownerReference has to name the DaemonSet, so an
+    unrelated workload is never evidence. Either lookup failing raises rather than
+    reporting an empty cluster: without both halves there is no way to tell an
+    interrupted bootstrap from a CNI whose pods are gone, and guessing "no CNI" is how a
+    second CNI lands on an existing cluster. Empty listings alone cannot rule out a CNI
+    installed in another namespace.
     """
-    return f"{_kube_system_pods(settings)}\n{_kube_system_daemonsets(settings)}"
+    return _kube_system_pods(settings) | _kube_system_daemonsets(settings)
 
 
 def policy_cni_detected(settings: Settings) -> bool:
-    """Whether kube-system lists Calico or Cilium resources."""
-    evidence = _cni_evidence(settings)
-    return any(marker in evidence for marker in POLICY_CNI_MARKERS)
+    """Whether kube-system shows Calico or Cilium evidence."""
+    return bool(_cni_evidence(settings) & set(POLICY_CNI_DAEMONSETS))
 
 
 def warn_on_policy_cni(settings: Settings) -> None:
@@ -273,6 +430,8 @@ def load_kind_config(path: Path) -> dict:
         text = path.read_text(encoding="utf-8")
     except OSError as exc:
         raise HarnessError(f"cannot read the Kind configuration at {path}: {exc}") from exc
+    except UnicodeDecodeError as exc:
+        raise HarnessError(f"cannot read the Kind configuration at {path} as UTF-8: {exc}") from exc
     try:
         data = yaml.safe_load(text)
     except yaml.YAMLError as exc:
@@ -342,12 +501,25 @@ def default_cni_disabled(config: dict) -> bool:
 
 
 def _write_temp_kind_config(config: dict) -> Path:
-    """The effective config written to a temporary file for `kind create cluster --config`."""
-    with tempfile.NamedTemporaryFile(
-        mode="w", prefix="k8s-tests-kind-", suffix=".yaml", delete=False, encoding="utf-8"
-    ) as handle:
-        yaml.safe_dump(config, handle)
-        return Path(handle.name)
+    """The effective config written to a temporary file for `kind create cluster --config`.
+
+    A file that was written and closed is left in place for `create` to remove once Kind
+    has run. If writing or closing the file fails, it is removed and the failure propagates.
+    """
+    path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", prefix="k8s-tests-kind-", suffix=".yaml", delete=False, encoding="utf-8"
+        ) as handle:
+            path = Path(handle.name)
+            yaml.safe_dump(config, handle)
+            return path
+    except BaseException:
+        if path is not None:
+            # The write or close failure is what the caller needs; an unlink problem must not hide it.
+            with contextlib.suppress(OSError):
+                path.unlink(missing_ok=True)
+        raise
 
 
 def require_kind_context(settings: Settings) -> None:
@@ -427,11 +599,9 @@ def ensure_calico(settings: Settings) -> None:
     timeout = duration_arg(settings.timeout)
     require_kind_context(settings)
     evidence = _cni_evidence(settings)
-    kindnet = "kindnet" in evidence
-    calico = any(
-        name == "daemonset.apps/calico-node" or name.startswith("pod/calico-node-") for name in evidence.splitlines()
-    )
-    other = [marker for marker in POLICY_CNI_MARKERS if marker != "calico-node" and marker in evidence]
+    kindnet = KINDNET_DAEMONSET in evidence
+    calico = CALICO_DAEMONSET in evidence
+    other = sorted(evidence & set(POLICY_CNI_DAEMONSETS) - {CALICO_DAEMONSET})
     if other:
         raise HarnessError(
             f"CNI=calico was requested but Kind cluster {settings.kind_cluster} already exists with "
@@ -591,11 +761,15 @@ def status(settings: Settings) -> None:
 
 
 __all__ = [
+    "CALICO_DAEMONSET",
     "CALICO_MANIFEST",
+    "CILIUM_DAEMONSET",
+    "CNI_DAEMONSETS",
     "DEFAULT_API_TIMEOUT",
+    "KINDNET_DAEMONSET",
     "KIND_CALICO_POOL",
     "NODE_LABEL",
-    "POLICY_CNI_MARKERS",
+    "POLICY_CNI_DAEMONSETS",
     "calico_kind_config",
     "clusters",
     "create",

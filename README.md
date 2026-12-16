@@ -555,7 +555,8 @@ k8s-tests up --openshell       # install after the operators (same as OPENSHELL=
 Before installing, upgrading or uninstalling, the harness checks the selected
 context's API server and CA against the named Kind cluster. If a release exists,
 Helm metadata must match the requested name and namespace and identify the
-`openshell` chart. Unset `HELM_KUBEAPISERVER` so Helm uses the same context.
+`openshell` chart. Unset `HELM_KUBEAPISERVER` so Helm uses the same context, and
+`HELM_KUBECONTEXT` must not name a context other than that one.
 
 The installation includes the Agent Sandbox controller and CRDs from a **pinned**
 release manifest (`AGENT_SANDBOX_MANIFEST`, `v1.0.14` — never `latest/download`), a

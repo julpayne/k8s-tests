@@ -665,6 +665,16 @@ def _require_openshell_target(settings: Settings, helm: str) -> bool:
     # Helm can override the server even with an explicit --kube-context.
     if os.environ.get("HELM_KUBEAPISERVER"):
         raise HarnessError("unset HELM_KUBEAPISERVER to use the verified Kind context")
+    # The verified context is passed as an explicit --kube-context on every Helm call,
+    # but refuse an inherited HELM_KUBECONTEXT that names any other context rather than
+    # trust flag precedence to keep this release operation on the Kind cluster. A value
+    # naming the verified context itself is the same target the harness verified.
+    context_override = os.environ.get("HELM_KUBECONTEXT")
+    if context_override and context_override != settings.kube_context:
+        raise HarnessError(
+            f"HELM_KUBECONTEXT is set to {context_override}; unset it or set it to "
+            f"{settings.kube_context} to use the verified Kind context"
+        )
     release = settings.openshell_release
     namespace = settings.openshell_namespace
     result = run(

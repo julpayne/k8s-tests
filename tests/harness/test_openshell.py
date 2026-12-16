@@ -310,6 +310,22 @@ def pod_list(stdout: str, *, returncode: int = 0, stderr: str = ""):
     return cni_listings((returncode, stdout, stderr), (0, "", ""))
 
 
+def pods_json(*specs: tuple[str, str | None]) -> str:
+    """A `get pods -o json` payload; each spec is `(pod name, owning DaemonSet or None)`.
+
+    The CNI evidence checks only count a pod whose ownerReferences name an expected
+    DaemonSet, so a pod without that owner is exactly what an unrelated workload looks
+    like to the harness.
+    """
+    items = []
+    for name, owner in specs:
+        metadata: dict[str, object] = {"name": name}
+        if owner is not None:
+            metadata["ownerReferences"] = [{"kind": "DaemonSet", "name": owner}]
+        items.append({"metadata": metadata})
+    return json.dumps({"items": items})
+
+
 def nodes_json(*statuses: str | None) -> str:
     """A `kube get nodes -o json` stand-in: one node per status, `None` for a node with no Ready condition."""
     items = []
@@ -320,7 +336,8 @@ def nodes_json(*statuses: str | None) -> str:
 
 
 def test_kindnet_warns_loudly_that_isolation_is_not_real(monkeypatch, capsys):
-    monkeypatch.setattr(cluster, "kube_result", pod_list("pod/kindnet-abcde\npod/coredns-12345\n"))
+    listing = pods_json(("kindnet-abcde", "kindnet"), ("coredns-12345", None))
+    monkeypatch.setattr(cluster, "kube_result", pod_list(listing))
     cluster.warn_on_policy_cni(Settings())
     err = capsys.readouterr().err
     assert "NetworkPolicy" in err
@@ -328,9 +345,9 @@ def test_kindnet_warns_loudly_that_isolation_is_not_real(monkeypatch, capsys):
     assert "CNI=calico" in err
 
 
-@pytest.mark.parametrize("pod", ["calico-node", "cilium-agent"])
-def test_cni_pods_do_not_verify_policy_enforcement(monkeypatch, capsys, pod):
-    monkeypatch.setattr(cluster, "kube_result", pod_list(f"pod/{pod}-abcde\n"))
+@pytest.mark.parametrize(("pod", "owner"), [("calico-node-abcde", "calico-node"), ("cilium-agent-abcde", "cilium")])
+def test_cni_pods_do_not_verify_policy_enforcement(monkeypatch, capsys, pod, owner):
+    monkeypatch.setattr(cluster, "kube_result", pod_list(pods_json((pod, owner))))
     cluster.warn_on_policy_cni(Settings())
     err = capsys.readouterr().err
     assert "enforcement is unverified" in err
@@ -378,7 +395,7 @@ def test_calico_accepts_an_alias_for_the_same_kind_cluster(monkeypatch, kind_kub
         return "https://kind:6443\nY2E=" if args[:2] == ("config", "view") else ""
 
     monkeypatch.setattr(cluster, "kube", fake_kube)
-    monkeypatch.setattr(cluster, "kube_result", pod_list("pod/calico-node-abc"))
+    monkeypatch.setattr(cluster, "kube_result", pod_list(pods_json(("calico-node-abc", "calico-node"))))
     cluster.ensure_calico(settings)
     assert calls[0][:2] == ("config", "view")
     assert ("apply", "-f", CALICO_MANIFEST) in calls
@@ -389,16 +406,18 @@ def verified_kind_context(monkeypatch):
     monkeypatch.setattr(cluster, "require_kind_context", lambda settings: None)
     monkeypatch.setattr(openshell, "require_kind_context", lambda settings: None)
     monkeypatch.delenv("HELM_KUBEAPISERVER", raising=False)
+    monkeypatch.delenv("HELM_KUBECONTEXT", raising=False)
 
 
 def test_calico_cannot_be_switched_in_an_existing_kindnet_cluster(monkeypatch, verified_kind_context):
-    monkeypatch.setattr(cluster, "kube_result", pod_list("pod/kindnet-abcde\n"))
+    monkeypatch.setattr(cluster, "kube_result", pod_list(pods_json(("kindnet-abcde", "kindnet"))))
     with pytest.raises(HarnessError, match="cannot switch CNI"):
         cluster.ensure_calico(Settings(cni="calico"))
 
 
 def test_calico_and_kindnet_together_are_refused_on_an_existing_cluster(monkeypatch, verified_kind_context):
-    monkeypatch.setattr(cluster, "kube_result", pod_list("pod/kindnet-abcde\npod/calico-node-abcde\n"))
+    listing = pods_json(("kindnet-abcde", "kindnet"), ("calico-node-abcde", "calico-node"))
+    monkeypatch.setattr(cluster, "kube_result", pod_list(listing))
     with pytest.raises(HarnessError, match="both"):
         cluster.ensure_calico(Settings(cni="calico"))
 
@@ -422,7 +441,7 @@ def test_a_failed_pod_listing_warns_that_enforcement_is_unknown(monkeypatch, cap
 
 def test_calico_refuses_an_existing_cluster_with_an_unknown_cni(monkeypatch, verified_kind_context):
     # Flannel runs in kube-flannel, leaving no matching pods or DaemonSets in kube-system.
-    monkeypatch.setattr(cluster, "kube_result", pod_list("pod/coredns-abc"))
+    monkeypatch.setattr(cluster, "kube_result", pod_list(pods_json(("coredns-abc", None))))
     calls = []
 
     def fake_kube(settings, *args, **kwargs):
@@ -437,7 +456,7 @@ def test_calico_refuses_an_existing_cluster_with_an_unknown_cni(monkeypatch, ver
 
 def test_calico_resumes_an_interrupted_bootstrap(monkeypatch, verified_kind_context):
     calls: list[tuple[object, ...]] = []
-    monkeypatch.setattr(cluster, "kube_result", pod_list(""))
+    monkeypatch.setattr(cluster, "kube_result", pod_list(pods_json()))
 
     def fake_kube(settings, *args, **kwargs):
         calls.append(args)
@@ -451,7 +470,7 @@ def test_calico_resumes_an_interrupted_bootstrap(monkeypatch, verified_kind_cont
 
 def test_calico_still_applies_on_an_existing_calico_cluster(monkeypatch, verified_kind_context):
     calls: list[tuple[object, ...]] = []
-    monkeypatch.setattr(cluster, "kube_result", pod_list("pod/calico-node-abcde\n"))
+    monkeypatch.setattr(cluster, "kube_result", pod_list(pods_json(("calico-node-abcde", "calico-node"))))
     monkeypatch.setattr(cluster, "kube", lambda settings, *args, **kwargs: calls.append(args) or "")
     cluster.ensure_calico(Settings(cni="calico"))
     apply = next(call for call in calls if "apply" in call)
@@ -459,19 +478,19 @@ def test_calico_still_applies_on_an_existing_calico_cluster(monkeypatch, verifie
 
 
 def test_calico_is_refused_on_an_existing_cilium_cluster(monkeypatch, verified_kind_context):
-    monkeypatch.setattr(cluster, "kube_result", pod_list("pod/cilium-agent-abcde\n"))
+    monkeypatch.setattr(cluster, "kube_result", pod_list(pods_json(("cilium-agent-abcde", "cilium"))))
     with pytest.raises(HarnessError, match="cannot switch CNI"):
         cluster.ensure_calico(Settings(cni="calico"))
 
 
 def test_a_kindnet_daemonset_without_pods_still_blocks_the_switch(monkeypatch, verified_kind_context):
-    monkeypatch.setattr(cluster, "kube_result", cni_listings((0, "", ""), (0, "daemonset.apps/kindnet\n", "")))
+    monkeypatch.setattr(cluster, "kube_result", cni_listings((0, pods_json(), ""), (0, "daemonset.apps/kindnet\n", "")))
     with pytest.raises(HarnessError, match="cannot switch CNI"):
         cluster.ensure_calico(Settings(cni="calico"))
 
 
 def test_a_cilium_daemonset_without_pods_still_blocks_the_switch(monkeypatch, verified_kind_context):
-    monkeypatch.setattr(cluster, "kube_result", cni_listings((0, "", ""), (0, "daemonset.apps/cilium\n", "")))
+    monkeypatch.setattr(cluster, "kube_result", cni_listings((0, pods_json(), ""), (0, "daemonset.apps/cilium\n", "")))
     with pytest.raises(HarnessError, match="cannot switch CNI"):
         cluster.ensure_calico(Settings(cni="calico"))
 
@@ -480,7 +499,7 @@ def test_kindnet_and_calico_daemonsets_without_pods_are_refused(monkeypatch, ver
     monkeypatch.setattr(
         cluster,
         "kube_result",
-        cni_listings((0, "", ""), (0, "daemonset.apps/kindnet\ndaemonset.apps/calico-node\n", "")),
+        cni_listings((0, pods_json(), ""), (0, "daemonset.apps/kindnet\ndaemonset.apps/calico-node\n", "")),
     )
     with pytest.raises(HarnessError, match="both"):
         cluster.ensure_calico(Settings(cni="calico"))
@@ -488,7 +507,9 @@ def test_kindnet_and_calico_daemonsets_without_pods_are_refused(monkeypatch, ver
 
 def test_a_calico_daemonset_without_pods_resumes_the_install(monkeypatch, verified_kind_context):
     calls: list[tuple[object, ...]] = []
-    monkeypatch.setattr(cluster, "kube_result", cni_listings((0, "", ""), (0, "daemonset.apps/calico-node\n", "")))
+    monkeypatch.setattr(
+        cluster, "kube_result", cni_listings((0, pods_json(), ""), (0, "daemonset.apps/calico-node\n", ""))
+    )
     monkeypatch.setattr(cluster, "kube", lambda settings, *args, **kwargs: calls.append(args) or "")
     cluster.ensure_calico(Settings(cni="calico"))
     apply = next(call for call in calls if "apply" in call)
@@ -497,7 +518,7 @@ def test_a_calico_daemonset_without_pods_resumes_the_install(monkeypatch, verifi
 
 @pytest.mark.parametrize("statuses", [("True",), ("False", "True"), ("Unknown",), ()])
 def test_pending_marker_cannot_override_ready_or_unknown_nodes(monkeypatch, verified_kind_context, statuses):
-    monkeypatch.setattr(cluster, "kube_result", pod_list("pod/coredns-abc"))
+    monkeypatch.setattr(cluster, "kube_result", pod_list(pods_json(("coredns-abc", None))))
 
     def fake_kube(settings, *args, **kwargs):
         assert args[0] == "get"
@@ -509,7 +530,7 @@ def test_pending_marker_cannot_override_ready_or_unknown_nodes(monkeypatch, veri
 
 
 def test_a_node_without_a_ready_condition_blocks_the_resume(monkeypatch, verified_kind_context):
-    monkeypatch.setattr(cluster, "kube_result", pod_list("pod/coredns-abc"))
+    monkeypatch.setattr(cluster, "kube_result", pod_list(pods_json(("coredns-abc", None))))
 
     def fake_kube(settings, *args, **kwargs):
         if "namespace" in args:
@@ -523,7 +544,7 @@ def test_a_node_without_a_ready_condition_blocks_the_resume(monkeypatch, verifie
 
 def test_every_node_explicitly_notready_resumes_the_bootstrap(monkeypatch, verified_kind_context):
     calls: list[tuple[object, ...]] = []
-    monkeypatch.setattr(cluster, "kube_result", pod_list("pod/coredns-abc"))
+    monkeypatch.setattr(cluster, "kube_result", pod_list(pods_json(("coredns-abc", None))))
 
     def fake_kube(settings, *args, **kwargs):
         calls.append(args)
@@ -540,7 +561,7 @@ def test_every_node_explicitly_notready_resumes_the_bootstrap(monkeypatch, verif
 
 
 def test_an_unparsable_node_listing_blocks_the_resume(monkeypatch, verified_kind_context):
-    monkeypatch.setattr(cluster, "kube_result", pod_list("pod/coredns-abc"))
+    monkeypatch.setattr(cluster, "kube_result", pod_list(pods_json(("coredns-abc", None))))
 
     def fake_kube(settings, *args, **kwargs):
         return "pending" if "namespace" in args else "not json"
@@ -556,7 +577,7 @@ def test_calico_create_recovers_without_deleting_the_cluster(monkeypatch, verifi
     seen = _create_probe(monkeypatch, bootstrap=True)
     calls = []
     monkeypatch.setattr(cluster, "delete", lambda settings: pytest.fail("unexpected cluster deletion"))
-    monkeypatch.setattr(cluster, "kube_result", pod_list(""))
+    monkeypatch.setattr(cluster, "kube_result", pod_list(pods_json()))
     monkeypatch.setattr(cluster, "clusters", lambda settings: [settings.kind_cluster] if "config" in seen else [])
 
     def fake_kube(settings, *args, **kwargs):
@@ -590,7 +611,7 @@ def test_calico_create_recovers_without_deleting_the_cluster(monkeypatch, verifi
 def test_one_marked_node_cannot_authorize_an_unmarked_cluster(monkeypatch, verified_kind_context):
     listing = json.loads(nodes_json("False", "False"))
     listing["items"][0]["metadata"]["labels"] = {cluster.CALICO_BOOTSTRAP: "pending"}
-    monkeypatch.setattr(cluster, "kube_result", pod_list(""))
+    monkeypatch.setattr(cluster, "kube_result", pod_list(pods_json()))
 
     def read_only(settings, *args, **kwargs):
         assert args[0] == "get"
@@ -604,14 +625,14 @@ def test_one_marked_node_cannot_authorize_an_unmarked_cluster(monkeypatch, verif
 def test_a_failed_daemonset_listing_stops_calico_before_anything_is_applied(monkeypatch, verified_kind_context):
     applied: list[tuple[object, ...]] = []
     monkeypatch.setattr(cluster, "kube", lambda settings, *args, **kwargs: applied.append(args) or "")
-    monkeypatch.setattr(cluster, "kube_result", cni_listings((0, "", ""), (1, "", "connection refused")))
+    monkeypatch.setattr(cluster, "kube_result", cni_listings((0, pods_json(), ""), (1, "", "connection refused")))
     with pytest.raises(HarnessError, match="cannot read the kube-system daemonsets.*connection refused"):
         cluster.ensure_calico(Settings(cni="calico"))
     assert applied == []
 
 
 def test_a_failed_daemonset_listing_warns_that_enforcement_is_unknown(monkeypatch, capsys):
-    monkeypatch.setattr(cluster, "kube_result", cni_listings((0, "", ""), (1, "", "connection refused")))
+    monkeypatch.setattr(cluster, "kube_result", cni_listings((0, pods_json(), ""), (1, "", "connection refused")))
     cluster.warn_on_policy_cni(Settings())
     err = capsys.readouterr().err
     assert "cannot verify whether the cluster enforces NetworkPolicy" in err
@@ -619,9 +640,68 @@ def test_a_failed_daemonset_listing_warns_that_enforcement_is_unknown(monkeypatc
 
 
 def test_a_calico_daemonset_without_pods_does_not_verify_enforcement(monkeypatch, capsys):
-    monkeypatch.setattr(cluster, "kube_result", cni_listings((0, "", ""), (0, "daemonset.apps/calico-node\n", "")))
+    monkeypatch.setattr(
+        cluster, "kube_result", cni_listings((0, pods_json(), ""), (0, "daemonset.apps/calico-node\n", ""))
+    )
     cluster.warn_on_policy_cni(Settings())
     assert "enforcement is unverified" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("pod", "owner"),
+    [("cilium-agent-abcde", "cluster-mesh-cilium"), ("calico-node-abcde", "calico-node-debug")],
+)
+def test_a_pod_owned_by_a_differently_named_daemonset_is_not_policy_cni_evidence(monkeypatch, capsys, pod, owner):
+    monkeypatch.setattr(cluster, "kube_result", pod_list(pods_json((pod, owner))))
+    cluster.warn_on_policy_cni(Settings())
+    err = capsys.readouterr().err
+    assert "No Calico or Cilium" in err
+
+
+def test_an_unrelated_pod_named_like_calico_node_is_not_calico_evidence(monkeypatch, capsys):
+    monkeypatch.setattr(cluster, "kube_result", pod_list(pods_json(("calico-node-backup", None))))
+    cluster.warn_on_policy_cni(Settings())
+    err = capsys.readouterr().err
+    assert "No Calico or Cilium" in err
+
+
+def test_an_unrelated_pod_named_like_kindnet_does_not_block_the_switch(monkeypatch, verified_kind_context):
+    monkeypatch.setattr(cluster, "kube_result", pod_list(pods_json(("kindnet-backup", None))))
+    monkeypatch.setattr(cluster, "kube", lambda settings, *args, **kwargs: "")
+    # No kindnet evidence means the run reaches the bootstrap check, not the kindnet refusal.
+    with pytest.raises(HarnessError, match="bootstrap"):
+        cluster.ensure_calico(Settings(cni="calico"))
+
+
+def test_a_calico_like_daemonset_is_not_calico_evidence(monkeypatch, verified_kind_context):
+    monkeypatch.setattr(
+        cluster,
+        "kube_result",
+        cni_listings((0, pods_json(), ""), (0, "daemonset.apps/calico-node-debug\n", "")),
+    )
+    applied: list[tuple[object, ...]] = []
+    monkeypatch.setattr(cluster, "kube", lambda settings, *args, **kwargs: applied.append(args) or "")
+    with pytest.raises(HarnessError, match="bootstrap"):
+        cluster.ensure_calico(Settings(cni="calico"))
+    assert not any("apply" in call for call in applied)
+
+
+def test_an_unparsable_pod_listing_warns_that_enforcement_is_unknown(monkeypatch, capsys):
+    monkeypatch.setattr(cluster, "kube_result", pod_list("not json"))
+    cluster.warn_on_policy_cni(Settings())
+    err = capsys.readouterr().err
+    assert "cannot verify whether the cluster enforces NetworkPolicy" in err
+    assert "cannot parse" in err
+
+
+def test_an_unparsable_pod_listing_stops_calico_before_anything_is_applied(monkeypatch, verified_kind_context):
+    applied: list[tuple[object, ...]] = []
+    monkeypatch.setattr(cluster, "kube", lambda settings, *args, **kwargs: applied.append(args) or "")
+    monkeypatch.setattr(cluster, "kube_result", pod_list("not json"))
+    with pytest.raises(HarnessError, match="cannot parse"):
+        cluster.ensure_calico(Settings(cni="calico"))
+    assert applied == []
+
 
 
 @pytest.mark.parametrize("operation", [openshell.install_openshell, openshell.uninstall_openshell])
@@ -635,12 +715,40 @@ def test_openshell_rejects_an_unrelated_context_before_mutation(monkeypatch, kin
         operation(settings)
 
 
-def test_helm_cannot_override_the_verified_kind_target(monkeypatch, verified_kind_context):
+@pytest.mark.parametrize("operation", [openshell.install_openshell, openshell.uninstall_openshell])
+def test_helm_cannot_override_the_verified_kind_target(monkeypatch, verified_kind_context, operation):
     monkeypatch.setenv("HELM_KUBEAPISERVER", "https://other:6443")
     monkeypatch.setattr(openshell, "require_tool", lambda name, hint: name)
     monkeypatch.setattr(openshell, "run", Mock(side_effect=AssertionError))
     with pytest.raises(HarnessError, match="HELM_KUBEAPISERVER"):
-        openshell.install_openshell(Settings())
+        operation(Settings())
+
+
+@pytest.mark.parametrize("operation", [openshell.install_openshell, openshell.uninstall_openshell])
+def test_helm_context_naming_another_context_is_refused_before_mutation(monkeypatch, verified_kind_context, operation):
+    monkeypatch.setenv("HELM_KUBECONTEXT", "kind-other")
+    monkeypatch.setattr(openshell, "require_tool", lambda name, hint: name)
+    monkeypatch.setattr(openshell, "run", Mock(side_effect=AssertionError))
+    monkeypatch.setattr(openshell, "kube", Mock(side_effect=AssertionError))
+    with pytest.raises(HarnessError, match="HELM_KUBECONTEXT"):
+        operation(Settings())
+
+
+@pytest.mark.parametrize("operation", [openshell.install_openshell, openshell.uninstall_openshell])
+def test_helm_context_naming_the_verified_context_is_allowed(monkeypatch, verified_kind_context, operation):
+    monkeypatch.setenv("HELM_KUBECONTEXT", "kind-trustyai")
+    monkeypatch.setattr(openshell, "require_tool", lambda name, hint: name)
+    monkeypatch.setattr(
+        openshell,
+        "run",
+        Mock(return_value=subprocess.CompletedProcess(["helm"], 1, "", "Error: release: not found")),
+    )
+    monkeypatch.setattr(openshell, "require_server_version", Mock())
+    monkeypatch.setattr(openshell, "require_default_storage_class", Mock())
+    monkeypatch.setattr(openshell, "warn_on_policy_cni", Mock())
+    monkeypatch.setattr(openshell, "kube", Mock(return_value=""))
+    monkeypatch.setattr(openshell, "wait_for_gateway", Mock())
+    operation(Settings())
 
 
 @pytest.fixture
@@ -662,7 +770,7 @@ def test_install_checks_the_release_and_warns_even_with_calico(helm_commands, mo
         subprocess.CompletedProcess(["helm"], 0, "", ""),
     ]
     monkeypatch.setattr(openshell, "require_server_version", Mock())
-    monkeypatch.setattr(cluster, "kube_result", pod_list("pod/calico-node-abc"))
+    monkeypatch.setattr(cluster, "kube_result", pod_list(pods_json(("calico-node-abc", "calico-node"))))
     monkeypatch.setattr(openshell, "kube", Mock(return_value="standard (default)"))
     monkeypatch.setattr(openshell, "wait_for_gateway", Mock())
     openshell.install_openshell(settings)
@@ -1078,6 +1186,17 @@ def test_duration_arg_refuses_an_invalid_timeout_before_any_command_runs():
 @pytest.mark.parametrize("duration", ["9223372036854775807ns", "+9223372036.854775807s", "2562047h47m16.854775807s"])
 def test_duration_arg_accepts_the_exact_go_limit(duration):
     assert cluster.duration_arg(duration) == duration
+
+
+def test_timeout_seconds_refuses_a_duration_go_cannot_parse():
+    # Python's exact arithmetic reads this as exactly 9223372036854775807 (the
+    # signed 64-bit maximum), but Go's float64 fractional conversion rounds up
+    # to 2**63, so time.ParseDuration - and therefore kubectl and Helm - reject
+    # the string outright. The validation has to use Go's arithmetic.
+    with pytest.raises(HarnessError, match="TIMEOUT"):
+        cluster.timeout_seconds("2562047.7880152155022222h")
+    with pytest.raises(HarnessError, match="TIMEOUT"):
+        cluster.duration_arg("2562047.7880152155022222h")
 
 
 @pytest.mark.parametrize(
