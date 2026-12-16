@@ -703,7 +703,6 @@ def test_an_unparsable_pod_listing_stops_calico_before_anything_is_applied(monke
     assert applied == []
 
 
-
 @pytest.mark.parametrize("operation", [openshell.install_openshell, openshell.uninstall_openshell])
 def test_openshell_rejects_an_unrelated_context_before_mutation(monkeypatch, kind_kubeconfig, operation):
     settings = Settings(kind_cluster="dev", kube_context="old", kind_provider="docker")
