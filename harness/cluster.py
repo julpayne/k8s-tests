@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import re
 import subprocess
 import tempfile
 import time
@@ -135,161 +136,61 @@ def start_registry(settings: Settings) -> None:
         start_container(settings, name)
 
 
-_DIGITS = frozenset("0123456789")
 _UNIT_NS = {"ns": 1, "us": 1000, "µs": 1000, "μs": 1000, "ms": 10**6, "s": 10**9, "m": 60 * 10**9, "h": 3600 * 10**9}
 # time.ParseDuration accepts at most math.MaxInt64 nanoseconds for a nonnegative duration.
 _MAX_DURATION_NS = 2**63 - 1
-# The bound Go's own accumulation compares against before the final int64 check.
-_HALF_UINT64 = 1 << 63
-_HALF_UINT64_MINOR = _HALF_UINT64 // 10
+_COMPONENT = re.compile(r"([0-9]*)(?:\.([0-9]*))?([a-zµμ]+)")
 
 
-def _go_leading_int(value: str, pos: int) -> tuple[int, int] | None:
-    """Go's leadingInt: consume [0-9]* into a uint64 bounded at 1<<63.
-
-    Returns (integer, next position), or None when Go reports an overflow.
-    """
-    integer = 0
-    index = pos
-    while index < len(value) and value[index] in _DIGITS:
-        if integer > _HALF_UINT64_MINOR:
-            return None
-        integer = integer * 10 + (ord(value[index]) - ord("0"))
-        if integer > _HALF_UINT64:
-            return None
-        index += 1
-    return integer, index
-
-
-def _go_leading_fraction(value: str, pos: int) -> tuple[int, float, int]:
-    """Go's leadingFraction: consume [0-9]*, stopping accumulation on overflow.
-
-    Returns (fraction, scale, next position). Like Go, an overflowing fraction
-    keeps consuming digits without growing the value, instead of failing.
-    """
+def _fraction_ns(digits: str, unit: int) -> int:
+    """Match Go's bounded fraction and float64 rounding near the duration limit."""
     fraction = 0
     scale = 1.0
-    index = pos
-    overflow = False
-    while index < len(value) and value[index] in _DIGITS:
-        digit = ord(value[index]) - ord("0")
-        if overflow:
-            index += 1
-            continue
-        if fraction > (_HALF_UINT64 - 1) // 10:
-            overflow = True
-            index += 1
-            continue
-        y = fraction * 10 + digit
-        if y > _HALF_UINT64:
-            overflow = True
-            index += 1
-            continue
-        fraction = y
+    for digit in digits:
+        candidate = fraction * 10 + int(digit)
+        if candidate > 1 << 63:
+            break
+        fraction = candidate
         scale *= 10.0
-        index += 1
-    return fraction, scale, index
+    return int(fraction * (unit / scale))
 
 
-def _duration_total_ns(timeout: str) -> int:
-    """Validate a nonnegative Go duration the way time.ParseDuration reads it.
-
-    Go accumulates each component as a uint64, adds the fractional part via a
-    float64 conversion, and refuses a positive total above math.MaxInt64. The
-    Python-side validation mirrors that arithmetic exactly - rather than exact
-    Decimal math - so a TIMEOUT this accepts is always safe for kubectl and
-    Helm, including the exact signed 64-bit maximum nanoseconds.
-    """
+def _parse_duration(timeout: str) -> tuple[str, int]:
+    """Return a kubectl/Helm argument and the same duration in nanoseconds."""
     value = timeout.strip()
-    if value.startswith("-"):
-        raise HarnessError(f"invalid TIMEOUT {timeout!r}, a leading '-' is not allowed")
-    if value.startswith("+"):
-        value = value[1:]
-    if value.isascii() and value.isdigit():
-        # Go requires a unit, so bare seconds are read as integer seconds.
-        value += "s"
-    if not value:
-        raise HarnessError(f"invalid TIMEOUT {timeout!r}, expected a duration such as 300s or 1m30s")
-
-    def overflow() -> HarnessError:
-        return HarnessError(f"invalid TIMEOUT {timeout!r}, exceeds the signed 64-bit nanosecond limit")
-
-    total = 0
-    pos = 0
-    end = len(value)
-    while pos < end:
-        if value[pos] != "." and value[pos] not in _DIGITS:
-            raise HarnessError(f"invalid TIMEOUT {timeout!r}, expected a duration such as 300s or 1m30s")
-        start = pos
-        parsed = _go_leading_int(value, pos)
-        if parsed is None:
-            raise overflow()
-        integer, pos = parsed
-        whole_digits = pos != start
-        fraction = 0
-        scale = 1.0
-        if pos < end and value[pos] == ".":
-            pos += 1
-            fraction_start = pos
-            fraction, scale, pos = _go_leading_fraction(value, pos)
-            fraction_digits = pos != fraction_start
-        else:
-            fraction_digits = False
-        if not whole_digits and not fraction_digits:
-            raise HarnessError(f"invalid TIMEOUT {timeout!r}, expected a duration such as 300s or 1m30s")
-        unit_start = pos
-        while pos < end and value[pos] != "." and value[pos] not in _DIGITS:
-            pos += 1
-        if unit_start == pos:
-            raise HarnessError(f"invalid TIMEOUT {timeout!r}, missing unit in duration")
-        unit_text = value[unit_start:pos]
-        unit = _UNIT_NS.get(unit_text)
-        if unit is None:
-            raise HarnessError(f"invalid TIMEOUT {timeout!r}, unknown unit {unit_text!r} in duration")
-        if integer > _HALF_UINT64 // unit:
-            raise overflow()
-        integer *= unit
-        if fraction:
-            # float64 is what Go uses for the fractional part of a component.
-            integer += int(float(fraction) * (float(unit) / scale))
-            if integer > _HALF_UINT64:
-                raise overflow()
-        total += integer
-        if total > _HALF_UINT64:
-            raise overflow()
-    if total > _MAX_DURATION_NS:
-        # The final signed 64-bit check Go applies to nonnegative durations.
-        raise overflow()
-    return total
+    unsigned = value.removeprefix("+")
+    if unsigned.isascii() and unsigned.isdigit():
+        value = unsigned = f"{unsigned}s"
+    invalid = HarnessError(f"invalid TIMEOUT {timeout!r}, expected a duration such as 300s or 1m30s")
+    overflow = HarnessError(f"invalid TIMEOUT {timeout!r}, exceeds the signed 64-bit nanosecond limit")
+    if not unsigned:
+        raise invalid
+    total = pos = 0
+    while pos < len(unsigned):
+        match = _COMPONENT.match(unsigned, pos)
+        if not match:
+            raise invalid
+        whole, fraction, suffix = match.groups("")
+        if not (whole or fraction) or suffix not in _UNIT_NS:
+            raise invalid
+        # Reject huge inputs before asking int() to convert them.
+        whole = whole.lstrip("0") or "0"
+        if len(whole) > 19:
+            raise overflow
+        unit = _UNIT_NS[suffix]
+        total += int(whole) * unit + _fraction_ns(fraction, unit)
+        if total > _MAX_DURATION_NS:
+            raise overflow
+        pos = match.end()
+    return value, total
 
 
 def timeout_seconds(timeout: str) -> float:
-    """Parse a nonnegative kubectl duration, including 1m30s and +300s, or bare seconds.
-
-    Go durations allow one leading `+`, and kubectl and Helm accept it, so the shared
-    parser does too; a leading `-` is still refused, and so is a second sign.
-    """
-    return _duration_total_ns(timeout) / 10**9
+    return _parse_duration(timeout)[1] / 10**9
 
 
 def duration_arg(timeout: str) -> str:
-    """A duration kubectl and Helm accept: bare seconds gain an `s` suffix.
-
-    `timeout_seconds` reads bare seconds for the Python-side deadlines, but
-    kubectl's `--timeout` and Helm's `--timeout` parse Go durations, where a
-    bare `300` is "missing unit in duration". Normalize bare values to `<n>s`
-    before any command runs, so both spellings mean the same thing everywhere;
-    suffixed durations such as `20s` and `1m30s` are passed through unchanged,
-    as is a leading `+`, which Go durations allow. Suffixes are safe to pass
-    through because the validation mirrors Go's own arithmetic, so a TIMEOUT it
-    accepts parses identically under kubectl and Helm.
-    """
-    value = timeout.strip()
-    _duration_total_ns(value)  # refuse an invalid TIMEOUT before any command runs
-    bare = value[1:] if value.startswith("+") else value
-    if bare.isascii() and bare.isdigit():
-        return f"{bare}s"
-    return value
+    return _parse_duration(timeout)[0]
 
 
 def wait_for_api(settings: Settings) -> None:

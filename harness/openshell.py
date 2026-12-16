@@ -19,6 +19,7 @@ StatefulSet workload. Idempotent: re-running performs the upgrade and re-verifie
 from __future__ import annotations
 
 import http.client
+import io
 import json
 import os
 import re
@@ -174,99 +175,19 @@ def _remaining(deadline: float) -> float:
     return remaining
 
 
-class _DeadlineResponseReader:
-    """The response's file-like `fp`, bounding every read by one absolute deadline.
-
-    http.client parses the status line and the headers through `fp.readline()`
-    and reads the body through `fp.read()`/`fp.read1()`. Every operation on this
-    file-like object shrinks the socket timeout to the time left before
-    `deadline` and raises TimeoutError once it has passed, so a gateway that
-    dribbles a byte at a time — fast enough that no socket timeout ever trips —
-    still cannot stretch the probe past its deadline, whether the dribble is in
-    the headers or in the body. Data already received stays buffered, so lines
-    are assembled out of the buffer and only each socket operation is timed.
-    """
+class _DeadlineSocket(io.RawIOBase):
+    """Bound each socket read, including reads inside HTTP header and chunk parsing."""
 
     def __init__(self, sock: socket.socket, deadline: float) -> None:
         self._sock = sock
         self._deadline = deadline
-        self._buffer = bytearray()
-        self.closed = False
 
-    def _recv(self, size: int) -> bytes:
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, buffer: bytearray | memoryview) -> int:
         self._sock.settimeout(_remaining(self._deadline))
-        return self._sock.recv(size)
-
-    def _take_from_buffer(self, size: int) -> bytes:
-        chunk = bytes(self._buffer[:size])
-        del self._buffer[:size]
-        return chunk
-
-    def _buffered_line(self, limit: int) -> bytes | None:
-        index = self._buffer.find(b"\n")
-        if index != -1:
-            end = index + 1
-        elif 0 <= limit <= len(self._buffer):
-            # A line at least `limit` bytes long is cut, never awaited forever.
-            end = limit
-        else:
-            return None
-        if limit >= 0:
-            end = min(end, limit)
-        return self._take_from_buffer(end)
-
-    def readline(self, limit: int = -1) -> bytes:
-        while True:
-            line = self._buffered_line(limit)
-            if line is not None:
-                return line
-            chunk = self._recv(4096)
-            if not chunk:
-                return self._take_from_buffer(len(self._buffer)) if self._buffer else b""
-            self._buffer += chunk
-
-    def read(self, size: int | None = -1) -> bytes:
-        if size is None or size < 0:
-            out = bytearray()
-            while True:
-                if self._buffer:
-                    out += self._take_from_buffer(len(self._buffer))
-                    continue
-                chunk = self.read1(65536)
-                if not chunk:
-                    return bytes(out)
-                out += chunk
-        out = bytearray()
-        while len(out) < size:
-            if self._buffer:
-                out += self._take_from_buffer(size - len(out))
-                continue
-            chunk = self._recv(size - len(out))
-            if not chunk:
-                break
-            out += chunk
-        return bytes(out)
-
-    def read1(self, size: int = -1) -> bytes:
-        if size is None or size < 0:
-            size = 65536
-        if self._buffer:
-            return self._take_from_buffer(size)
-        return self._recv(size)
-
-    def readinto(self, b: bytearray | memoryview) -> int:
-        data = self.read(len(b))
-        b[: len(data)] = data
-        return len(data)
-
-    def peek(self, size: int = -1) -> bytes:
-        if size is None or size < 0:
-            size = len(self._buffer)
-        return bytes(self._buffer[:size])
-
-    def close(self) -> None:
-        # The socket's lifetime is the connection's; the probe closes it in its finally block.
-        self.closed = True
+        return self._sock.recv_into(buffer)
 
 
 def _read_body(response: http.client.HTTPResponse, deadline: float) -> bytes:
@@ -336,7 +257,7 @@ def _get(url: str, deadline: float) -> tuple[int, str] | None:
         response = http.client.HTTPResponse(sock, method="GET")
         # Drop the makefile reader built in __init__; ours bounds every read by the deadline.
         response.fp.close()
-        response.fp = _DeadlineResponseReader(sock, attempt_deadline)  # type: ignore[assignment]
+        response.fp = io.BufferedReader(_DeadlineSocket(sock, attempt_deadline))
         response.begin()  # the status line and the headers are read under the same deadline
         body = _read_body(response, attempt_deadline).decode("utf-8", "replace")
         _remaining(attempt_deadline)
