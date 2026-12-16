@@ -584,12 +584,16 @@ def system_provider_shipped(core_client: client.CoreV1Api, operator_namespace: s
     return bool(config_maps)
 
 
-def provider_image(core_client: client.CoreV1Api, namespace: str, provider: str) -> tuple[str, str]:
+def provider_image(
+    core_client: client.CoreV1Api, namespace: str, provider: str, key: str | None = None
+) -> tuple[str, str]:
     """The image the named provider's ConfigMap gives its adapter, and the ConfigMap.
 
     The image is read from the provider YAML the operator ships, and the check fails here
     rather than later when the provider is missing or the config changed shape: both are
-    what the image assertion is about.
+    what the image assertion is about. `key` overrides the data entry's name for the
+    providers whose label and key spell the id differently - lm_evaluation_harness is
+    labelled `lm-evaluation-harness` but keyed `lm_evaluation_harness.yaml`.
     """
     config_maps = core_client.list_namespaced_config_map(
         namespace=namespace, label_selector=f"{EVALHUB_PROVIDER_LABEL}={provider}"
@@ -601,7 +605,7 @@ def provider_image(core_client: client.CoreV1Api, namespace: str, provider: str)
             pytrace=False,
         )
     config_map = config_maps[0]
-    config = (config_map.data or {}).get(f"{provider}.yaml", "")
+    config = (config_map.data or {}).get(key or f"{provider}.yaml", "")
     in_runtime = False
     for line in config.splitlines():
         stripped = line.strip()
@@ -906,6 +910,68 @@ def wait_for_container_env(
             pytest.fail(
                 f"{namespace}/{name} did not roll out with {env_name}={expected} within {timeout}s "
                 f"(last value {last!r})",
+                pytrace=False,
+            )
+        time.sleep(interval)
+
+
+def wait_for_container_env_entry(
+    apps_client: client.AppsV1Api,
+    api_client: client.ApiClient,
+    name: str,
+    namespace: str,
+    container_name: str,
+    entry: dict[str, Any],
+    timeout: int = DEFAULT_WAIT_TIMEOUT,
+    interval: int = 5,
+) -> None:
+    """Wait until the rolled-out Deployment carries a whole env entry, ``valueFrom`` included.
+
+    ``wait_for_container_env`` compares literal values, which a ``valueFrom`` entry has
+    none of. This one waits for the entry to match the recorded one - name and
+    ``valueFrom`` together - in the same snapshot as a finished rollout, so a restore is
+    not confirmed by a rollout that completed before the operator applied the restored
+    entry: the generation a patch bumps is only observed after the operator rewrites
+    the Deployment, and until then a rollout wait can be satisfied by the old template.
+    """
+    expected = {"name": entry["name"]}
+    if entry.get("valueFrom") is not None:
+        expected["valueFrom"] = entry["valueFrom"]
+    deadline = time.monotonic() + timeout
+    while True:
+        deployment = apps_client.read_namespaced_deployment(name=name, namespace=namespace)
+        observed: dict[str, Any] | None = None
+        containers = ((deployment.spec.template.spec or None) and deployment.spec.template.spec.containers) or []
+        for container in containers:
+            if container.name != container_name:
+                continue
+            for env in container.env or []:
+                if env.name != entry["name"]:
+                    continue
+                observed = {"name": env.name}
+                if env.value_from is not None:
+                    observed["valueFrom"] = api_client.sanitize_for_serialization(env.value_from)
+        status = deployment.status
+        rolled = (
+            status.updated_replicas == deployment.spec.replicas
+            and status.ready_replicas == deployment.spec.replicas
+            and status.available_replicas == deployment.spec.replicas
+            and status.replicas == deployment.spec.replicas
+            and (status.observed_generation or 0) >= (deployment.metadata.generation or 0)
+        )
+        if observed == expected and rolled:
+            LOGGER.info(
+                "%s/%s container %s runs with the restored %s entry",
+                namespace,
+                name,
+                container_name,
+                entry["name"],
+            )
+            return
+        if time.monotonic() >= deadline:
+            pytest.fail(
+                f"{namespace}/{name} did not roll out with the restored {entry['name']} env entry "
+                f"within {timeout}s (last entry {observed!r})",
                 pytrace=False,
             )
         time.sleep(interval)

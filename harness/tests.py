@@ -29,6 +29,7 @@ SECTIONS = (
     "all",
     "adapters",
     "adapters-atif",
+    "adapters-lmeval",
     "adapters-mteb",
     "adapters-pyrit",
     "evalhub",
@@ -81,6 +82,13 @@ def section_marker(section: str, settings: Settings) -> str | None:
             # Kind cluster's time, so they are never part of the default run either.
             # The marker is `atif`: `-m` reads a hyphen as subtraction.
             return "atif"
+        case "adapters-lmeval":
+            # The lm-eval checks pull the contrib adapter image and fetch the benchmark
+            # dataset and a tokenizer from the Hub, so a cold job is minutes of a Kind
+            # cluster's time; `lm_eval` is the marker, for the same reason as `atif` (a
+            # hyphen would read as subtraction, and `lmeval` is already the LMEvalJob
+            # section's marker, which is a different component).
+            return "lm_eval"
         case "adapters-mteb":
             # The MTEB checks pull a large adapter image and download an embedding model
             # and a dataset from the Hub, so they are minutes of a Kind cluster's time
@@ -132,6 +140,7 @@ def pytest_arguments(
     section_report = {
         "adapters": settings.adapters_report_file,
         "adapters-atif": settings.adapters_atif_report_file,
+        "adapters-lmeval": settings.adapters_lmeval_report_file,
         "adapters-mteb": settings.adapters_mteb_report_file,
         "adapters-pyrit": settings.adapters_pyrit_report_file,
     }

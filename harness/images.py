@@ -133,11 +133,20 @@ def settings_with_adapter_registry_refs(
     When `template_keys` is set, adapters whose `evalhub-provider-*-image` key is absent
     are left empty: staging cannot rewrite a key the operator checkout does not ship yet
     (PyRIT on operator main today), and a default `ADAPTERS=all` build must still succeed.
+    Template-staged adapters are also left empty on a layout that deploys no module
+    operator, for the same reason: nothing would stage them, and the record must not
+    name an image the provider did not receive.
     """
     updates: dict[str, str] = {}
     for adapter in registry.selected_adapters(settings):
         field = f"{adapter.replace('-', '_')}_img"
         if getattr(settings, field, "") or "":
+            continue
+        if adapter in _template_staged_adapters() and not deploys_module_operator(settings):
+            warn(
+                f"skipping registry fill for {adapter}: the single-operator layout stages no "
+                "provider images, so the operator pin stays"
+            )
             continue
         key = provider_params_key(adapter)
         if template_keys is not None and key not in template_keys:
@@ -174,10 +183,59 @@ def registry_pipeline(settings: Settings) -> ImagePipeline:
         builders.append(NemoImage(settings, registry.registry_reference(settings, "nemo-guardrails-server")))
     for adapter in registry.selected_adapters(settings):
         name = registry.adapter_image_name(adapter)
+        field = f"{adapter.replace('-', '_')}_img"
+        if adapter in _template_staged_adapters() and not getattr(module_settings, field, ""):
+            # The fill skipped this adapter - its provider key is absent from the template,
+            # or this layout stages nothing - so the provider keeps the operator's pin and
+            # building the image would put a reference in the record the provider never
+            # received, which the adapters sections would then fail against.
+            continue
         builders.append(AdapterImage(settings, adapter, registry.registry_reference(settings, f"evalhub/{name}")))
     if registry.builds_lmes(settings):
         builders.append(LmesJobImage(settings, registry.registry_reference(settings, "evalhub/community-lmes")))
     return ImagePipeline(builders)
+
+
+def _template_staged_adapters() -> set[str]:
+    """The adapters whose image reaches the cluster only through the module template.
+
+    These are the ones with no RELATED_IMAGE_* mapping: `unmapped_adapter_overrides`
+    bakes their provider image into the module operator's manifests-template, so a
+    layout that deploys no module operator - or a template that lacks the key - leaves
+    the provider on its pin no matter what image the run names or builds.
+    """
+    from harness.deploy import RELATED_IMAGES
+
+    mapped = {field for _, field, _ in RELATED_IMAGES}
+    return {adapter for adapter in registry.CONTRIB_ADAPTERS if f"{adapter.replace('-', '_')}_img" not in mapped}
+
+
+def check_staged_adapter_images(settings: Settings) -> None:
+    """Refuse adapter images a layout without the module operator cannot deploy.
+
+    The template-staged providers - `_template_staged_adapters` - reach the cluster only
+    through the module image's baked manifests-template. A single-operator checkout
+    deploys no module operator and takes its operand images from the ConfigMap
+    `operand_images`, which carries no provider image keys for them, so an image named
+    for one here would be built and recorded as deployed while the cluster keeps the
+    operator's pin, and the adapters sections would then fail against an image that
+    never ran.
+    """
+    if deploys_module_operator(settings):
+        return
+    named = [
+        adapter
+        for adapter in registry.selected_adapters(settings)
+        if adapter in _template_staged_adapters() and getattr(settings, f"{adapter.replace('-', '_')}_img", "")
+    ]
+    if named:
+        flags = ", ".join(f"--{adapter.replace('_', '-')}-img" for adapter in named)
+        raise HarnessError(
+            f"this checkout deploys the single-operator layout, which stages no provider images "
+            f"into a module template (it has none), so {flags} would be built and recorded as "
+            "deployed while the cluster keeps the operator's pin. Unset them, or use a modular "
+            "checkout whose manifests-template carries the provider image keys."
+        )
 
 
 def check_nemo_load_path(settings: Settings) -> None:
@@ -203,6 +261,7 @@ def check_nemo_load_path(settings: Settings) -> None:
 
 def build_load_path_images(settings: Settings) -> None:
     """Build the images the load path deploys: the operators, and any adapter image this run names."""
+    check_staged_adapter_images(settings)
     check_nemo_load_path(settings)
     if settings.images_env_path.exists():
         info(f"removing {settings.images_env_path}: it records references this build replaces")
@@ -276,6 +335,7 @@ def images_all(settings: Settings) -> None:
     """Build every source image, push it to the local registry, and record the references."""
     require_cluster(settings)
     require_operator_repo(settings)
+    check_staged_adapter_images(settings)
     if settings.nemo_repo:
         require_checkout(settings.nemo_repo, "NEMO_REPO")
         if "nemo_img" in settings.explicit:

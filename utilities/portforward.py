@@ -12,6 +12,7 @@ import os
 import shutil
 import socket
 import subprocess
+import threading
 import time
 from collections.abc import Iterator
 
@@ -98,8 +99,18 @@ def port_forward(
     local_port: int,
     remote_port: int,
     scheme: str = "http",
+    reconnect: bool = False,
 ) -> Iterator[str]:
-    """Forward `local_port` to `target` and yield the local base URL."""
+    """Forward `local_port` to `target` and yield the local base URL.
+
+    With `reconnect`, a forward whose process exits is restarted against the same
+    target until the context closes. `kubectl port-forward` picks one Pod and stops
+    when that Pod is replaced, so a session-scoped forward across a rollout - the
+    EvalHub instance's Pod is rolled by any section that patches its spec - would
+    otherwise die with it and leave every later module sharing it with a dead port.
+    The restart windows are short but real: a request sent while nothing serves the
+    port fails, which a rollout boundary between modules never races.
+    """
     command = [
         kubectl_binary(),
         "--context",
@@ -111,11 +122,59 @@ def port_forward(
         f"{local_port}:{remote_port}",
     ]
     LOGGER.info("forwarding 127.0.0.1:%d to %s/%s:%d over %s", local_port, namespace, target, remote_port, scheme)
-    process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    stop = threading.Event()
+    current: dict[str, subprocess.Popen[str]] = {}
+
+    def launch() -> subprocess.Popen[str]:
+        process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        current["process"] = process
+        return process
+
+    process = launch()
+    _wait_for_local_port(local_port, process, PORT_FORWARD_TIMEOUT)
+
+    def supervise() -> None:
+        """Restart the forward when its process exits, until the context closes."""
+        while not stop.is_set():
+            running = current["process"]
+            if running.poll() is None:
+                stop.wait(0.5)
+                continue
+            LOGGER.info("port-forward to %s/%s exited; restarting", namespace, target)
+            time.sleep(1.0)
+            if stop.is_set():
+                return
+            # A tolerant wait, unlike the one above: the Service may have no ready Pod
+            # to forward to until a rollout finishes, and a failure here has no pytest
+            # thread to raise in, so it retries until the process exits or the context
+            # closes, and the outer loop relaunches it.
+            replacement = launch()
+            while replacement.poll() is None and not stop.is_set():
+                try:
+                    with socket.create_connection(("127.0.0.1", local_port), timeout=1):
+                        break
+                except OSError:
+                    time.sleep(0.5)
+
+    if reconnect:
+        supervisor = threading.Thread(target=supervise, daemon=True, name=f"port-forward-{local_port}")
+        supervisor.start()
+    else:
+        supervisor = None
     try:
-        _wait_for_local_port(local_port, process, PORT_FORWARD_TIMEOUT)
         yield f"{scheme}://127.0.0.1:{local_port}"
     finally:
+        stop.set()
+        if supervisor is not None:
+            # The supervisor may be mid-relaunch, and cleaning up a process it is
+            # about to replace would leak the replacement. Joining without a
+            # timeout guarantees cleanup cannot select the old process while a
+            # replacement can still be launched: every wait the supervisor takes
+            # is bounded (~1.5s) and re-checks `stop`, so it exits within a couple
+            # of seconds of `stop` being set; a bounded join that timed out would
+            # reintroduce exactly the leak it is here to prevent.
+            supervisor.join()
+        process = current["process"]
         process.terminate()
         with contextlib.suppress(subprocess.TimeoutExpired):
             process.wait(timeout=10)
