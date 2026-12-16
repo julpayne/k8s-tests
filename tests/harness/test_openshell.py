@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import http.client
 import http.server
+import json
 import subprocess
 import threading
 import time
@@ -108,6 +109,18 @@ def test_a_dry_run_prints_every_command_and_touches_nothing(monkeypatch, capsys)
     assert "rollout status statefulset/openshell --timeout=300s" in out
     assert "port-forward statefulset/openshell" in out
     assert "nothing was installed" in out
+
+
+def test_the_install_refuses_an_invalid_timeout_before_printing_anything(monkeypatch, capsys):
+    def explode(*args, **kwargs):
+        raise AssertionError("nothing may be printed or applied")
+
+    monkeypatch.setattr(openshell, "require_tool", explode)
+    monkeypatch.setattr(openshell, "kube", explode)
+    monkeypatch.setattr(openshell, "run", explode)
+    with pytest.raises(HarnessError, match="TIMEOUT"):
+        openshell.install_openshell(Settings(timeout="1m 30s"), dry_run=True)
+    assert capsys.readouterr().out == ""
 
 
 def test_a_dry_run_omits_the_auth_flag_when_authentication_is_wanted(monkeypatch, capsys):
@@ -296,6 +309,15 @@ def pod_list(stdout: str, *, returncode: int = 0, stderr: str = ""):
     return cni_listings((returncode, stdout, stderr), (0, "", ""))
 
 
+def nodes_json(*statuses: str | None) -> str:
+    """A `kube get nodes -o json` stand-in: one node per status, `None` for a node with no Ready condition."""
+    items = []
+    for index, status in enumerate(statuses):
+        conditions = [] if status is None else [{"type": "Ready", "status": status}]
+        items.append({"metadata": {"name": f"node-{index}"}, "status": {"conditions": conditions}})
+    return json.dumps({"items": items})
+
+
 def test_kindnet_warns_loudly_that_isolation_is_not_real(monkeypatch, capsys):
     monkeypatch.setattr(cluster, "kube_result", pod_list("pod/kindnet-abcde\npod/coredns-12345\n"))
     cluster.warn_on_policy_cni(Settings())
@@ -414,7 +436,7 @@ def test_calico_resumes_an_interrupted_bootstrap(monkeypatch, verified_kind_cont
 
     def fake_kube(settings, *args, **kwargs):
         calls.append(args)
-        return "pending" if "namespace" in args else "False"
+        return "pending" if "namespace" in args else nodes_json("False")
 
     monkeypatch.setattr(cluster, "kube", fake_kube)
     cluster.ensure_calico(Settings(cni="calico"), created=False)
@@ -479,13 +501,13 @@ def test_a_calico_daemonset_without_pods_resumes_the_install(monkeypatch, verifi
     assert CALICO_MANIFEST in apply
 
 
-@pytest.mark.parametrize("readiness", ["True", "False True", "Unknown", ""])
-def test_pending_marker_cannot_override_ready_or_unknown_nodes(monkeypatch, verified_kind_context, readiness):
+@pytest.mark.parametrize("statuses", [("True",), ("False", "True"), ("Unknown",), ()])
+def test_pending_marker_cannot_override_ready_or_unknown_nodes(monkeypatch, verified_kind_context, statuses):
     monkeypatch.setattr(cluster, "kube_result", pod_list("pod/coredns-abc"))
 
     def fake_kube(settings, *args, **kwargs):
         assert args[0] == "get"
-        return "pending" if "namespace" in args else readiness
+        return "pending" if "namespace" in args else nodes_json(*statuses)
 
     monkeypatch.setattr(cluster, "kube", fake_kube)
     with pytest.raises(HarnessError, match="NotReady"):
@@ -498,10 +520,7 @@ def test_a_node_without_a_ready_condition_blocks_the_resume(monkeypatch, verifie
     def fake_kube(settings, *args, **kwargs):
         if "namespace" in args:
             return "pending"
-        jsonpath = str(args[-1])
-        if "conditions" in jsonpath:
-            return "False"  # only one of the two nodes reports a Ready condition
-        return "node-a node-b"
+        return nodes_json("False", None)  # only one of the two nodes reports a Ready condition
 
     monkeypatch.setattr(cluster, "kube", fake_kube)
     with pytest.raises(HarnessError, match="NotReady"):
@@ -516,15 +535,25 @@ def test_every_node_explicitly_notready_resumes_the_bootstrap(monkeypatch, verif
         calls.append(args)
         if "namespace" in args:
             return "pending"
-        jsonpath = str(args[-1])
-        if "conditions" in jsonpath:
-            return "False False"
-        return "node-a node-b"
+        return nodes_json("False", "False")
 
     monkeypatch.setattr(cluster, "kube", fake_kube)
     cluster.ensure_calico(Settings(cni="calico"), created=False)
     apply = next(call for call in calls if "apply" in call)
     assert CALICO_MANIFEST in apply
+    node_gets = [call for call in calls if call[:2] == ("get", "nodes")]
+    assert len(node_gets) == 1  # the names and the conditions come from one API response
+
+
+def test_an_unparsable_node_listing_blocks_the_resume(monkeypatch, verified_kind_context):
+    monkeypatch.setattr(cluster, "kube_result", pod_list("pod/coredns-abc"))
+
+    def fake_kube(settings, *args, **kwargs):
+        return "pending" if "namespace" in args else "not json"
+
+    monkeypatch.setattr(cluster, "kube", fake_kube)
+    with pytest.raises(HarnessError, match="NotReady"):
+        cluster.ensure_calico(Settings(cni="calico"), created=False)
 
 
 def test_interrupted_calico_apply_leaves_the_marker_for_retry(monkeypatch, verified_kind_context):
@@ -828,6 +857,17 @@ def _create_probe(monkeypatch):
     return seen
 
 
+def test_create_refuses_an_invalid_timeout_before_kind_runs(monkeypatch):
+    def explode(*args, **kwargs):
+        raise AssertionError("kind must not be invoked")
+
+    monkeypatch.setattr(cluster, "require_tool", explode)
+    monkeypatch.setattr(cluster, "clusters", explode)
+    monkeypatch.setattr(cluster, "run", explode)
+    with pytest.raises(HarnessError, match="TIMEOUT"):
+        cluster.create(Settings(timeout="1m 30s"))
+
+
 def test_create_with_kindnet_uses_the_shipped_config_and_waits_five_minutes(monkeypatch):
     seen = _create_probe(monkeypatch)
     cluster.create(Settings())
@@ -951,12 +991,15 @@ def test_default_cni_disabled_reads_only_the_effective_config():
 # --- The health poll is bounded by its deadline ---
 
 
-@pytest.mark.parametrize("duration,seconds", [("1m30s", 90), ("1h5m0.5s", 3900.5), ("500ms", 0.5), ("20", 20)])
+@pytest.mark.parametrize(
+    "duration,seconds",
+    [("1m30s", 90), ("1h5m0.5s", 3900.5), ("500ms", 0.5), ("20", 20), ("+300s", 300), ("+1m30s", 90), ("+300", 300)],
+)
 def test_timeout_seconds(duration, seconds):
     assert cluster.timeout_seconds(duration) == seconds
 
 
-@pytest.mark.parametrize("duration", ["", "1mgarbage", "1m 30s", "-5s"])
+@pytest.mark.parametrize("duration", ["", "1mgarbage", "1m 30s", "-5s", "++300s", "+-5s"])
 def test_invalid_timeout_is_refused(duration):
     with pytest.raises(HarnessError, match="TIMEOUT"):
         cluster.timeout_seconds(duration)
@@ -972,6 +1015,9 @@ def test_invalid_timeout_is_refused(duration):
         ("1m30s", "1m30s"),
         ("500ms", "500ms"),
         ("1h5m0.5s", "1h5m0.5s"),
+        ("+300s", "+300s"),
+        ("+1m30s", "+1m30s"),
+        ("+300", "300s"),
     ],
 )
 def test_duration_arg_normalizes_bare_seconds_and_keeps_suffixed_values(timeout, expected):
@@ -1069,6 +1115,20 @@ def test_the_poll_returns_both_bodies_when_both_answer_200(monkeypatch):
 
 def test_get_returns_nothing_when_the_deadline_has_already_passed():
     assert openshell._get("http://127.0.0.1:1/healthz", time.monotonic() - 1) is None
+
+
+def test_an_attempt_whose_budget_expired_returns_none_instead_of_raising(monkeypatch):
+    class DrainingClock:
+        def __init__(self):
+            self.now = 1000.0
+
+        def monotonic(self):
+            self.now += 25.0
+            return self.now
+
+    # The entry check passes, but the budget is gone by the time the connection is built.
+    monkeypatch.setattr(openshell, "time", DrainingClock())
+    assert openshell._get("http://127.0.0.1:1/healthz", 1060.0) is None
 
 
 def test_a_dribbling_gateway_cannot_stretch_the_read_past_the_deadline():
@@ -1284,10 +1344,12 @@ def test_get_reads_a_close_delimited_response():
 
 def test_a_stalled_response_is_bounded_by_the_attempt_cap(monkeypatch):
     monkeypatch.setattr(openshell, "ATTEMPT_TIMEOUT", 0.5)
+    release = threading.Event()
 
     class Stall(http.server.BaseHTTPRequestHandler):
         def do_GET(self):
-            time.sleep(30)  # never answers within the attempt cap
+            # Stall during the probe, but be releasable so teardown does not wait out the delay.
+            release.wait(30)
 
         def log_message(self, *args):
             pass
@@ -1301,6 +1363,7 @@ def test_a_stalled_response_is_bounded_by_the_attempt_cap(monkeypatch):
         result = openshell._get(f"http://127.0.0.1:{server.server_port}/healthz", started + 30)
         elapsed = time.monotonic() - started
     finally:
+        release.set()  # the handler returns, so shutdown() completes without the 30s wait
         server.shutdown()
         server.server_close()
     assert result is None

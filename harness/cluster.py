@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 import subprocess
 import tempfile
@@ -131,8 +132,14 @@ _UNIT_SECONDS = {"ns": 1e-9, "us": 1e-6, "µs": 1e-6, "μs": 1e-6, "ms": 1e-3, "
 
 
 def timeout_seconds(timeout: str) -> float:
-    """Parse a nonnegative kubectl duration, including 1m30s, or bare seconds."""
+    """Parse a nonnegative kubectl duration, including 1m30s and +300s, or bare seconds.
+
+    Go durations allow one leading `+`, and kubectl and Helm accept it, so the shared
+    parser does too; a leading `-` is still refused, and so is a second sign.
+    """
     value = timeout.strip()
+    if value.startswith("+"):
+        value = value[1:]
     if value.isascii() and value.isdigit():
         return float(value)
     offset = 0
@@ -152,12 +159,14 @@ def duration_arg(timeout: str) -> str:
     kubectl's `--timeout` and Helm's `--timeout` parse Go durations, where a
     bare `300` is "missing unit in duration". Normalize bare values to `<n>s`
     before any command runs, so both spellings mean the same thing everywhere;
-    suffixed durations such as `20s` and `1m30s` are passed through unchanged.
+    suffixed durations such as `20s` and `1m30s` are passed through unchanged,
+    as is a leading `+`, which Go durations allow.
     """
     value = timeout.strip()
     timeout_seconds(value)  # refuse an invalid TIMEOUT before any command runs
-    if value.isascii() and value.isdigit():
-        return f"{value}s"
+    bare = value[1:] if value.startswith("+") else value
+    if bare.isascii() and bare.isdigit():
+        return f"{bare}s"
     return value
 
 
@@ -350,6 +359,23 @@ def _require_kind_context(settings: Settings) -> None:
         )
 
 
+def _node_ready_condition(item: object) -> str | None:
+    """The `Ready` condition status of one node from an API listing, or None when it does not carry one."""
+    if not isinstance(item, dict):
+        return None
+    status = item.get("status")
+    if not isinstance(status, dict):
+        return None
+    conditions = status.get("conditions")
+    if not isinstance(conditions, list):
+        return None
+    for condition in conditions:
+        if isinstance(condition, dict) and condition.get("type") == "Ready":
+            value = condition.get("status")
+            return value if isinstance(value, str) else None
+    return None
+
+
 def ensure_calico(settings: Settings, created: bool) -> None:
     """Only bootstrap a new Kind cluster or resume a known Calico installation.
 
@@ -426,28 +452,21 @@ def ensure_calico(settings: Settings, created: bool) -> None:
                     f"cannot identify the CNI on {settings.kind_cluster} or verify an interrupted Calico bootstrap. "
                     "Refusing to install a second CNI. Recreate the cluster with CNI=calico."
                 )
-            nodes = kube(
-                settings,
-                "get",
-                "nodes",
-                "-o",
-                "jsonpath={.items[*].metadata.name}",
-                capture=True,
-            )
-            ready = kube(
-                settings,
-                "get",
-                "nodes",
-                "-o",
-                "jsonpath={.items[*].status.conditions[?(@.type=='Ready')].status}",
-                capture=True,
-            )
-            reported = ready.split()
-            names = nodes.split()
-            # Every listed node must carry a Ready condition reading False. A node
-            # with no Ready condition reports nothing here, so it must not count as
-            # verified: as many values as there are nodes, and each of them False.
-            if not names or len(reported) != len(names) or any(status != "False" for status in reported):
+            listing = kube(settings, "get", "nodes", "-o", "json", capture=True)
+            try:
+                items = json.loads(listing).get("items")
+            except ValueError:
+                items = None
+            # Every node in this one API response must carry a Ready condition reading
+            # False. Reading both nodes and their conditions from the same listing means
+            # a second worker registering mid-check cannot slip through, and a node
+            # with no Ready condition, an empty list or an unparsable one is not verified.
+            verified = isinstance(items, list) and bool(items)
+            for item in items if isinstance(items, list) else []:
+                if _node_ready_condition(item) != "False":
+                    verified = False
+                    break
+            if not verified:
                 raise HarnessError(
                     "cannot resume Calico bootstrap unless every node explicitly reports NotReady (Ready=False)"
                 )
@@ -469,6 +488,9 @@ def ensure_calico(settings: Settings, created: bool) -> None:
 
 def create(settings: Settings) -> None:
     """Create the Kind cluster (idempotent), wake its nodes up, and wait for them."""
+    # Refuse an invalid TIMEOUT before Kind runs, so a corrected retry creates the
+    # cluster instead of finding one stranded without a CNI by this run.
+    duration_arg(settings.timeout)
     require_tool(settings.kind, "install kind, or set KIND to its path")
     require_tool(settings.kubectl, "install kubectl, or set KUBECTL to its path")
 

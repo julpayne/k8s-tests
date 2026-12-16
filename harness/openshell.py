@@ -319,8 +319,13 @@ def _get(url: str, deadline: float) -> tuple[int, str] | None:
     # chance to shrink the socket timeout per operation or to raise when the
     # budget is gone.
     attempt_deadline = min(deadline, time.monotonic() + ATTEMPT_TIMEOUT)
-    connection = connection_class(parsed.hostname, port, timeout=min(HTTP_TIMEOUT, attempt_deadline - time.monotonic()))
+    connection = None
     try:
+        budget = attempt_deadline - time.monotonic()
+        if budget <= 0:
+            # The budget expired between the entry check and here: not a crash.
+            return None
+        connection = connection_class(parsed.hostname, port, timeout=min(HTTP_TIMEOUT, budget))
         connection.connect()
         _remaining(attempt_deadline)  # the connect itself must not have eaten the attempt budget
         connection.request("GET", target)
@@ -339,7 +344,8 @@ def _get(url: str, deadline: float) -> tuple[int, str] | None:
         # readable response: all are "not ready", not a crash.
         return None
     finally:
-        connection.close()
+        if connection is not None:
+            connection.close()
 
 
 def poll_gateway_health(base: str, seconds: float) -> dict[str, str]:
@@ -481,6 +487,9 @@ def install_openshell(settings: Settings, *, dry_run: bool = False) -> None:
     Idempotent: re-running performs the upgrade and re-verifies. On a dry run every
     command is printed and nothing is touched — no cluster, no Helm.
     """
+    # Refuse an invalid TIMEOUT before anything is printed or applied, and reuse the
+    # validated duration for every wait this install issues.
+    timeout = duration_arg(settings.timeout)
     if dry_run:
         helm = "helm"
         info("dry run: printing the commands without a cluster or Helm")
@@ -501,7 +510,7 @@ def install_openshell(settings: Settings, *, dry_run: bool = False) -> None:
         "rollout",
         "status",
         f"deployment/{AGENT_SANDBOX_DEPLOYMENT}",
-        f"--timeout={duration_arg(settings.timeout)}",
+        f"--timeout={timeout}",
     )
 
     info(f"creating namespace {settings.openshell_namespace}")
@@ -541,7 +550,7 @@ def install_openshell(settings: Settings, *, dry_run: bool = False) -> None:
         settings.openshell_namespace,
         "--wait",
         "--timeout",
-        duration_arg(settings.timeout),
+        timeout,
         "--set",
         "server.drivers.kubernetes.workspaceMode=shared",
         "--set",
@@ -571,7 +580,7 @@ def install_openshell(settings: Settings, *, dry_run: bool = False) -> None:
         "rollout",
         "status",
         f"statefulset/{settings.openshell_release}",
-        f"--timeout={duration_arg(settings.timeout)}",
+        f"--timeout={timeout}",
     )
 
     if dry_run:
