@@ -458,7 +458,7 @@ SETTINGS: tuple[Setting, ...] = (
         choices=("kindnet", "calico"),
         help=(
             "CNI the Kind cluster runs: kindnet (default; NetworkPolicy is not enforced) or "
-            "calico (pinned; enforces it, for egress-denial checks)"
+            "calico (pinned, verify enforcement with a traffic probe)"
         ),
     ),
 )

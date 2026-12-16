@@ -5,17 +5,18 @@ from __future__ import annotations
 import http.client
 import http.server
 import json
+import os
 import subprocess
 import threading
 import time
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 
 import pytest
 import yaml
 from click.testing import CliRunner
 
-from harness import cli, cluster, openshell, resources
+from harness import cli, cluster, deploy, openshell, resources
 from harness.cluster import CALICO_MANIFEST
 from harness.config import DEFAULT_AGENT_SANDBOX_MANIFEST, SETTINGS, Settings
 from harness.shell import HarnessError
@@ -327,16 +328,13 @@ def test_kindnet_warns_loudly_that_isolation_is_not_real(monkeypatch, capsys):
     assert "CNI=calico" in err
 
 
-def test_calico_does_not_warn(monkeypatch, capsys):
-    monkeypatch.setattr(cluster, "kube_result", pod_list("pod/calico-node-abcde\npod/coredns-12345\n"))
+@pytest.mark.parametrize("pod", ["calico-node", "cilium-agent"])
+def test_cni_pods_do_not_verify_policy_enforcement(monkeypatch, capsys, pod):
+    monkeypatch.setattr(cluster, "kube_result", pod_list(f"pod/{pod}-abcde\n"))
     cluster.warn_on_policy_cni(Settings())
-    assert capsys.readouterr().err == ""
-
-
-def test_cilium_does_not_warn(monkeypatch, capsys):
-    monkeypatch.setattr(cluster, "kube_result", pod_list("pod/cilium-agent-abcde\n"))
-    cluster.warn_on_policy_cni(Settings())
-    assert capsys.readouterr().err == ""
+    err = capsys.readouterr().err
+    assert "enforcement is unverified" in err
+    assert "curl probe" in err
 
 
 @pytest.fixture
@@ -349,9 +347,8 @@ def kind_kubeconfig(monkeypatch):
     monkeypatch.setattr(cluster, "run", fake_run)
 
 
-@pytest.mark.parametrize("created", [True, False])
 @pytest.mark.parametrize("identity", ["https://other:6443\nY2E=", "https://kind:6443\nb2xk", ""])
-def test_calico_rejects_an_unrelated_context_before_applying(monkeypatch, kind_kubeconfig, created, identity):
+def test_calico_rejects_an_unrelated_context_before_applying(monkeypatch, kind_kubeconfig, identity):
     settings = Settings(kind_cluster="dev", kube_context="old", cni="calico", kind_provider="docker")
 
     def fake_kube(settings, *args, **kwargs):
@@ -360,7 +357,7 @@ def test_calico_rejects_an_unrelated_context_before_applying(monkeypatch, kind_k
 
     monkeypatch.setattr(cluster, "kube", fake_kube)
     with pytest.raises(HarnessError, match="old.*dev"):
-        cluster.ensure_calico(settings, created=created)
+        cluster.ensure_calico(settings)
 
 
 @pytest.mark.parametrize("code", [0, 1])
@@ -368,7 +365,7 @@ def test_unreadable_kind_config_never_prints_its_contents(monkeypatch, code):
     result = subprocess.CompletedProcess(["kind"], code, "client-key-data: [private", "")
     monkeypatch.setattr(cluster, "run", lambda *args, **kwargs: result)
     with pytest.raises(HarnessError, match="kubeconfig") as error:
-        cluster.ensure_calico(Settings(kind_provider="docker"), created=True)
+        cluster.ensure_calico(Settings(kind_provider="docker"))
     assert "private" not in str(error.value)
 
 
@@ -381,26 +378,29 @@ def test_calico_accepts_an_alias_for_the_same_kind_cluster(monkeypatch, kind_kub
         return "https://kind:6443\nY2E=" if args[:2] == ("config", "view") else ""
 
     monkeypatch.setattr(cluster, "kube", fake_kube)
-    cluster.ensure_calico(settings, created=True)
+    monkeypatch.setattr(cluster, "kube_result", pod_list("pod/calico-node-abc"))
+    cluster.ensure_calico(settings)
     assert calls[0][:2] == ("config", "view")
-    assert any("annotate" in call for call in calls[: calls.index(("apply", "-f", CALICO_MANIFEST))])
+    assert ("apply", "-f", CALICO_MANIFEST) in calls
 
 
 @pytest.fixture
 def verified_kind_context(monkeypatch):
-    monkeypatch.setattr(cluster, "_require_kind_context", lambda settings: None)
+    monkeypatch.setattr(cluster, "require_kind_context", lambda settings: None)
+    monkeypatch.setattr(openshell, "require_kind_context", lambda settings: None)
+    monkeypatch.delenv("HELM_KUBEAPISERVER", raising=False)
 
 
 def test_calico_cannot_be_switched_in_an_existing_kindnet_cluster(monkeypatch, verified_kind_context):
     monkeypatch.setattr(cluster, "kube_result", pod_list("pod/kindnet-abcde\n"))
     with pytest.raises(HarnessError, match="cannot switch CNI"):
-        cluster.ensure_calico(Settings(cni="calico"), created=False)
+        cluster.ensure_calico(Settings(cni="calico"))
 
 
 def test_calico_and_kindnet_together_are_refused_on_an_existing_cluster(monkeypatch, verified_kind_context):
     monkeypatch.setattr(cluster, "kube_result", pod_list("pod/kindnet-abcde\npod/calico-node-abcde\n"))
     with pytest.raises(HarnessError, match="both"):
-        cluster.ensure_calico(Settings(cni="calico"), created=False)
+        cluster.ensure_calico(Settings(cni="calico"))
 
 
 def test_a_failed_pod_listing_stops_calico_before_anything_is_applied(monkeypatch, verified_kind_context):
@@ -408,7 +408,7 @@ def test_a_failed_pod_listing_stops_calico_before_anything_is_applied(monkeypatc
     monkeypatch.setattr(cluster, "kube", lambda settings, *args, **kwargs: applied.append(args) or "")
     monkeypatch.setattr(cluster, "kube_result", pod_list("", returncode=1, stderr="connection refused"))
     with pytest.raises(HarnessError, match="cannot read the kube-system pods.*connection refused"):
-        cluster.ensure_calico(Settings(cni="calico"), created=False)
+        cluster.ensure_calico(Settings(cni="calico"))
     assert applied == []
 
 
@@ -424,9 +424,14 @@ def test_calico_refuses_an_existing_cluster_with_an_unknown_cni(monkeypatch, ver
     # Flannel runs in kube-flannel, leaving no matching pods or DaemonSets in kube-system.
     monkeypatch.setattr(cluster, "kube_result", pod_list("pod/coredns-abc"))
     calls = []
-    monkeypatch.setattr(cluster, "kube", lambda settings, *args, **kwargs: calls.append(args) or "")
+
+    def fake_kube(settings, *args, **kwargs):
+        calls.append(args)
+        return nodes_json("False") if "nodes" in args else ""
+
+    monkeypatch.setattr(cluster, "kube", fake_kube)
     with pytest.raises(HarnessError, match="bootstrap"):
-        cluster.ensure_calico(Settings(cni="calico"), created=False)
+        cluster.ensure_calico(Settings(cni="calico"))
     assert not any("apply" in call for call in calls)
 
 
@@ -439,7 +444,7 @@ def test_calico_resumes_an_interrupted_bootstrap(monkeypatch, verified_kind_cont
         return "pending" if "namespace" in args else nodes_json("False")
 
     monkeypatch.setattr(cluster, "kube", fake_kube)
-    cluster.ensure_calico(Settings(cni="calico"), created=False)
+    cluster.ensure_calico(Settings(cni="calico"))
     apply = next(call for call in calls if "apply" in call)
     assert CALICO_MANIFEST in apply
 
@@ -448,7 +453,7 @@ def test_calico_still_applies_on_an_existing_calico_cluster(monkeypatch, verifie
     calls: list[tuple[object, ...]] = []
     monkeypatch.setattr(cluster, "kube_result", pod_list("pod/calico-node-abcde\n"))
     monkeypatch.setattr(cluster, "kube", lambda settings, *args, **kwargs: calls.append(args) or "")
-    cluster.ensure_calico(Settings(cni="calico"), created=False)
+    cluster.ensure_calico(Settings(cni="calico"))
     apply = next(call for call in calls if "apply" in call)
     assert CALICO_MANIFEST in apply
 
@@ -456,30 +461,19 @@ def test_calico_still_applies_on_an_existing_calico_cluster(monkeypatch, verifie
 def test_calico_is_refused_on_an_existing_cilium_cluster(monkeypatch, verified_kind_context):
     monkeypatch.setattr(cluster, "kube_result", pod_list("pod/cilium-agent-abcde\n"))
     with pytest.raises(HarnessError, match="cannot switch CNI"):
-        cluster.ensure_calico(Settings(cni="calico"), created=False)
-
-
-def test_calico_is_applied_with_a_rollout_wait_on_a_fresh_cluster(monkeypatch, verified_kind_context):
-    calls: list[tuple[object, ...]] = []
-    monkeypatch.setattr(cluster, "kube", lambda settings, *args, **kwargs: calls.append(args) or "")
-    cluster.ensure_calico(Settings(cni="calico"), created=True)
-    apply = next(call for call in calls if "apply" in call)
-    assert CALICO_MANIFEST in apply
-    rollout = next(call for call in calls if "rollout" in call)
-    assert "daemonset/calico-node" in rollout
-    assert calls[-1] == ("annotate", "namespace", "kube-system", f"{cluster.CALICO_BOOTSTRAP}-")
+        cluster.ensure_calico(Settings(cni="calico"))
 
 
 def test_a_kindnet_daemonset_without_pods_still_blocks_the_switch(monkeypatch, verified_kind_context):
     monkeypatch.setattr(cluster, "kube_result", cni_listings((0, "", ""), (0, "daemonset.apps/kindnet\n", "")))
     with pytest.raises(HarnessError, match="cannot switch CNI"):
-        cluster.ensure_calico(Settings(cni="calico"), created=False)
+        cluster.ensure_calico(Settings(cni="calico"))
 
 
 def test_a_cilium_daemonset_without_pods_still_blocks_the_switch(monkeypatch, verified_kind_context):
     monkeypatch.setattr(cluster, "kube_result", cni_listings((0, "", ""), (0, "daemonset.apps/cilium\n", "")))
     with pytest.raises(HarnessError, match="cannot switch CNI"):
-        cluster.ensure_calico(Settings(cni="calico"), created=False)
+        cluster.ensure_calico(Settings(cni="calico"))
 
 
 def test_kindnet_and_calico_daemonsets_without_pods_are_refused(monkeypatch, verified_kind_context):
@@ -489,14 +483,14 @@ def test_kindnet_and_calico_daemonsets_without_pods_are_refused(monkeypatch, ver
         cni_listings((0, "", ""), (0, "daemonset.apps/kindnet\ndaemonset.apps/calico-node\n", "")),
     )
     with pytest.raises(HarnessError, match="both"):
-        cluster.ensure_calico(Settings(cni="calico"), created=False)
+        cluster.ensure_calico(Settings(cni="calico"))
 
 
 def test_a_calico_daemonset_without_pods_resumes_the_install(monkeypatch, verified_kind_context):
     calls: list[tuple[object, ...]] = []
     monkeypatch.setattr(cluster, "kube_result", cni_listings((0, "", ""), (0, "daemonset.apps/calico-node\n", "")))
     monkeypatch.setattr(cluster, "kube", lambda settings, *args, **kwargs: calls.append(args) or "")
-    cluster.ensure_calico(Settings(cni="calico"), created=False)
+    cluster.ensure_calico(Settings(cni="calico"))
     apply = next(call for call in calls if "apply" in call)
     assert CALICO_MANIFEST in apply
 
@@ -511,7 +505,7 @@ def test_pending_marker_cannot_override_ready_or_unknown_nodes(monkeypatch, veri
 
     monkeypatch.setattr(cluster, "kube", fake_kube)
     with pytest.raises(HarnessError, match="NotReady"):
-        cluster.ensure_calico(Settings(cni="calico"), created=False)
+        cluster.ensure_calico(Settings(cni="calico"))
 
 
 def test_a_node_without_a_ready_condition_blocks_the_resume(monkeypatch, verified_kind_context):
@@ -524,7 +518,7 @@ def test_a_node_without_a_ready_condition_blocks_the_resume(monkeypatch, verifie
 
     monkeypatch.setattr(cluster, "kube", fake_kube)
     with pytest.raises(HarnessError, match="NotReady"):
-        cluster.ensure_calico(Settings(cni="calico"), created=False)
+        cluster.ensure_calico(Settings(cni="calico"))
 
 
 def test_every_node_explicitly_notready_resumes_the_bootstrap(monkeypatch, verified_kind_context):
@@ -538,7 +532,7 @@ def test_every_node_explicitly_notready_resumes_the_bootstrap(monkeypatch, verif
         return nodes_json("False", "False")
 
     monkeypatch.setattr(cluster, "kube", fake_kube)
-    cluster.ensure_calico(Settings(cni="calico"), created=False)
+    cluster.ensure_calico(Settings(cni="calico"))
     apply = next(call for call in calls if "apply" in call)
     assert CALICO_MANIFEST in apply
     node_gets = [call for call in calls if call[:2] == ("get", "nodes")]
@@ -553,56 +547,58 @@ def test_an_unparsable_node_listing_blocks_the_resume(monkeypatch, verified_kind
 
     monkeypatch.setattr(cluster, "kube", fake_kube)
     with pytest.raises(HarnessError, match="NotReady"):
-        cluster.ensure_calico(Settings(cni="calico"), created=False)
+        cluster.ensure_calico(Settings(cni="calico"))
 
 
-def test_interrupted_calico_apply_leaves_the_marker_for_retry(monkeypatch, verified_kind_context):
+@pytest.mark.parametrize("failure", ["readiness", "apply"])
+def test_calico_create_recovers_without_deleting_the_cluster(monkeypatch, verified_kind_context, failure):
+    settings = Settings(cni="calico")
+    seen = _create_probe(monkeypatch, bootstrap=True)
     calls = []
+    monkeypatch.setattr(cluster, "delete", lambda settings: pytest.fail("unexpected cluster deletion"))
+    monkeypatch.setattr(cluster, "kube_result", pod_list(""))
+    monkeypatch.setattr(cluster, "clusters", lambda settings: [settings.kind_cluster] if "config" in seen else [])
 
-    def interrupted(settings, *args, **kwargs):
+    def fake_kube(settings, *args, **kwargs):
         calls.append(args)
-        if "apply" in args:
+        if args[:2] == ("get", "nodes"):
+            listing = json.loads(nodes_json("False"))
+            listing["items"][0]["metadata"]["labels"] = seen["config"]["nodes"][0]["labels"]
+            return json.dumps(listing)
+        if args[0] == "apply" and failure == "apply":
             raise HarnessError("interrupted")
         return ""
 
-    monkeypatch.setattr(cluster, "kube", interrupted)
+    monkeypatch.setattr(cluster, "kube", fake_kube)
+    if failure == "readiness":
+        monkeypatch.setattr(cluster, "wait_for_api", Mock(side_effect=[HarnessError("interrupted"), None]))
     with pytest.raises(HarnessError, match="interrupted"):
-        cluster.ensure_calico(Settings(cni="calico"), created=True)
-    assert calls == [
-        ("annotate", "namespace", "kube-system", f"{cluster.CALICO_BOOTSTRAP}=pending"),
-        ("apply", "-f", CALICO_MANIFEST),
-    ]
+        cluster.create(settings)
+    assert not any(call[0] == "label" for call in calls)
+    if failure == "readiness":
+        assert not calls
+    failure = None
+    calls.clear()
+    cluster.create(settings)
+    assert ("apply", "-f", CALICO_MANIFEST) in calls
+    rollout = next(call for call in calls if "rollout" in call)
+    assert "daemonset/calico-node" in rollout
+    clear = ("label", "nodes", "-l", f"{cluster.CALICO_BOOTSTRAP}=pending", f"{cluster.CALICO_BOOTSTRAP}-")
+    assert calls.index(rollout) < calls.index(clear)
 
 
-def test_a_failed_pending_annotation_deletes_only_the_cluster_this_run_created(monkeypatch, verified_kind_context):
-    deleted: list[str] = []
-    monkeypatch.setattr(cluster, "delete", lambda settings: deleted.append(settings.kind_cluster))
+def test_one_marked_node_cannot_authorize_an_unmarked_cluster(monkeypatch, verified_kind_context):
+    listing = json.loads(nodes_json("False", "False"))
+    listing["items"][0]["metadata"]["labels"] = {cluster.CALICO_BOOTSTRAP: "pending"}
+    monkeypatch.setattr(cluster, "kube_result", pod_list(""))
 
-    def interrupted(settings, *args, **kwargs):
-        if "annotate" in args:
-            raise HarnessError("connection refused")
-        raise AssertionError("nothing may be applied after the marker could not be recorded")
+    def read_only(settings, *args, **kwargs):
+        assert args[0] == "get"
+        return json.dumps(listing) if "nodes" in args else ""
 
-    monkeypatch.setattr(cluster, "kube", interrupted)
-    with pytest.raises(HarnessError, match="pending Calico bootstrap annotation"):
-        cluster.ensure_calico(Settings(cni="calico", kind_cluster="dev"), created=True)
-    assert deleted == ["dev"]
-
-
-def test_a_failed_deletion_after_a_failed_annotation_says_what_to_run(monkeypatch, verified_kind_context):
-    def boom(settings):
-        raise HarnessError("kind is not installed")
-
-    monkeypatch.setattr(cluster, "delete", boom)
-
-    def interrupted(settings, *args, **kwargs):
-        if "annotate" in args:
-            raise HarnessError("connection refused")
-        raise AssertionError("nothing may be applied after the marker could not be recorded")
-
-    monkeypatch.setattr(cluster, "kube", interrupted)
-    with pytest.raises(HarnessError, match="k8s-tests down"):
-        cluster.ensure_calico(Settings(cni="calico"), created=True)
+    monkeypatch.setattr(cluster, "kube", read_only)
+    with pytest.raises(HarnessError, match="second CNI"):
+        cluster.ensure_calico(Settings(cni="calico"))
 
 
 def test_a_failed_daemonset_listing_stops_calico_before_anything_is_applied(monkeypatch, verified_kind_context):
@@ -610,7 +606,7 @@ def test_a_failed_daemonset_listing_stops_calico_before_anything_is_applied(monk
     monkeypatch.setattr(cluster, "kube", lambda settings, *args, **kwargs: applied.append(args) or "")
     monkeypatch.setattr(cluster, "kube_result", cni_listings((0, "", ""), (1, "", "connection refused")))
     with pytest.raises(HarnessError, match="cannot read the kube-system daemonsets.*connection refused"):
-        cluster.ensure_calico(Settings(cni="calico"), created=False)
+        cluster.ensure_calico(Settings(cni="calico"))
     assert applied == []
 
 
@@ -622,59 +618,103 @@ def test_a_failed_daemonset_listing_warns_that_enforcement_is_unknown(monkeypatc
     assert "connection refused" in err
 
 
-def test_a_calico_daemonset_without_pods_does_not_warn(monkeypatch, capsys):
+def test_a_calico_daemonset_without_pods_does_not_verify_enforcement(monkeypatch, capsys):
     monkeypatch.setattr(cluster, "kube_result", cni_listings((0, "", ""), (0, "daemonset.apps/calico-node\n", "")))
     cluster.warn_on_policy_cni(Settings())
-    assert capsys.readouterr().err == ""
+    assert "enforcement is unverified" in capsys.readouterr().err
 
 
-def test_uninstall_removes_only_the_helm_release(monkeypatch, capsys):
-    calls: list[list[str]] = []
+@pytest.mark.parametrize("operation", [openshell.install_openshell, openshell.uninstall_openshell])
+def test_openshell_rejects_an_unrelated_context_before_mutation(monkeypatch, kind_kubeconfig, operation):
+    settings = Settings(kind_cluster="dev", kube_context="old", kind_provider="docker")
+    monkeypatch.setattr(openshell, "require_tool", lambda name, hint: name)
+    monkeypatch.setattr(cluster, "kube", lambda *args, **kwargs: "https://other:6443\nY2E=")
+    monkeypatch.setattr(openshell, "run", Mock(side_effect=AssertionError))
+    monkeypatch.setattr(openshell, "kube", Mock(side_effect=AssertionError))
+    with pytest.raises(HarnessError, match="old.*dev"):
+        operation(settings)
 
-    def fake_run(command, **kwargs):
-        calls.append([str(part) for part in command])
-        return subprocess.CompletedProcess([str(part) for part in command], 0, "", "")
 
-    monkeypatch.setattr(openshell, "run", fake_run)
-    monkeypatch.setattr(openshell, "require_tool", lambda name, hint="": name)
+def test_helm_cannot_override_the_verified_kind_target(monkeypatch, verified_kind_context):
+    monkeypatch.setenv("HELM_KUBEAPISERVER", "https://other:6443")
+    monkeypatch.setattr(openshell, "require_tool", lambda name, hint: name)
+    monkeypatch.setattr(openshell, "run", Mock(side_effect=AssertionError))
+    with pytest.raises(HarnessError, match="HELM_KUBEAPISERVER"):
+        openshell.install_openshell(Settings())
+
+
+@pytest.fixture
+def helm_commands(monkeypatch, verified_kind_context):
+    monkeypatch.setattr(openshell, "require_tool", lambda name, hint: name)
+    runner = Mock()
+    monkeypatch.setattr(openshell, "run", runner)
+    return runner
+
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_install_checks_the_release_and_warns_even_with_calico(helm_commands, monkeypatch, capsys, existing):
+    settings = Settings()
+    metadata = json.dumps({"name": "openshell", "namespace": "openshell", "chart": "openshell"})
+    helm_commands.side_effect = [
+        subprocess.CompletedProcess(["helm"], 0, metadata, "")
+        if existing
+        else subprocess.CompletedProcess(["helm"], 1, "", "Error: release: not found"),
+        subprocess.CompletedProcess(["helm"], 0, "", ""),
+    ]
+    monkeypatch.setattr(openshell, "require_server_version", Mock())
+    monkeypatch.setattr(cluster, "kube_result", pod_list("pod/calico-node-abc"))
+    monkeypatch.setattr(openshell, "kube", Mock(return_value="standard (default)"))
+    monkeypatch.setattr(openshell, "wait_for_gateway", Mock())
+    openshell.install_openshell(settings)
+    assert "metadata" in helm_commands.call_args_list[0].args[0]
+    assert "upgrade" in helm_commands.call_args.args[0]
+    assert "enforcement is unverified" in capsys.readouterr().err
+
+
+def test_uninstall_removes_only_the_helm_release(helm_commands, capsys):
+    metadata = json.dumps({"name": "gateway", "namespace": "dev", "chart": "openshell", "version": "0.1.11"})
+    helm_commands.return_value = subprocess.CompletedProcess(["helm"], 0, metadata, "")
+    openshell.uninstall_openshell(Settings(openshell_release="gateway", openshell_namespace="dev"))
+    commands = [" ".join(call.args[0]) for call in helm_commands.call_args_list]
+    assert commands == [
+        "helm --kube-context kind-trustyai get metadata gateway --namespace dev -o json",
+        "helm --kube-context kind-trustyai uninstall gateway --namespace dev --wait --timeout 300s",
+    ]
+    assert "left in place" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("operation", [openshell.install_openshell, openshell.uninstall_openshell])
+@pytest.mark.parametrize(
+    "metadata",
+    [
+        "invalid",
+        "{}",
+        "[]",
+        '{"name":"openshell","namespace":"openshell","chart":"openshell-other"}',
+        '{"name":"other","namespace":"openshell","chart":"openshell"}',
+        '{"name":"openshell","namespace":"other","chart":"openshell"}',
+    ],
+)
+def test_openshell_refuses_unverified_releases(helm_commands, operation, metadata):
+    helm_commands.return_value = subprocess.CompletedProcess(["helm"], 0, metadata, "")
+    with pytest.raises(HarnessError, match="cannot verify release"):
+        operation(Settings())
+    helm_commands.assert_called_once()
+    assert "metadata" in helm_commands.call_args.args[0]
+
+
+def test_uninstall_when_the_release_is_absent_installs_nothing(helm_commands, capsys):
+    helm_commands.return_value = subprocess.CompletedProcess(["helm"], 1, "", 'Error: "openshell" release: not found')
     openshell.uninstall_openshell(Settings())
-    flat = [" ".join(call) for call in calls]
-    assert any(
-        line.startswith("helm --kube-context kind-trustyai status openshell --namespace openshell") for line in flat
-    )
-    assert any(
-        line.startswith("helm --kube-context kind-trustyai uninstall openshell --namespace openshell") for line in flat
-    )
-    assert not any("delete" in line for line in flat)
-    err = capsys.readouterr().err
-    assert "left in place" in err
+    helm_commands.assert_called_once()
+    assert "is not installed" in capsys.readouterr().out
 
 
-def test_uninstall_when_the_release_is_absent_installs_nothing(monkeypatch, capsys):
-    def fake_run(command, **kwargs):
-        argv = [str(part) for part in command]
-        return subprocess.CompletedProcess(
-            argv, 1 if "status" in argv else 0, "", 'Error: "openshell" release: not found'
-        )
-
-    monkeypatch.setattr(openshell, "run", fake_run)
-    monkeypatch.setattr(openshell, "require_tool", lambda name, hint="": name)
-    openshell.uninstall_openshell(Settings())
-    out = capsys.readouterr().out
-    assert "is not installed" in out
-
-
-def test_uninstall_propagates_a_helm_status_failure_that_is_not_absence(monkeypatch):
-    def fake_run(command, **kwargs):
-        argv = [str(part) for part in command]
-        if "status" in argv:
-            return subprocess.CompletedProcess(argv, 1, "", "Error: connection refused")
-        raise AssertionError("helm uninstall must not run when the status check failed")
-
-    monkeypatch.setattr(openshell, "run", fake_run)
-    monkeypatch.setattr(openshell, "require_tool", lambda name, hint="": name)
-    with pytest.raises(HarnessError, match="helm status failed for release openshell.*connection refused"):
+def test_uninstall_propagates_a_helm_metadata_failure_that_is_not_absence(helm_commands):
+    helm_commands.return_value = subprocess.CompletedProcess(["helm"], 1, "", "Error: connection refused")
+    with pytest.raises(HarnessError, match="helm get metadata failed for release openshell.*connection refused"):
         openshell.uninstall_openshell(Settings())
+    helm_commands.assert_called_once()
 
 
 def test_status_fails_when_kubectl_is_missing(runner, tmp_path):
@@ -832,7 +872,7 @@ def test_help_lists_the_openshell_commands(runner):
 # --- The effective Kind configuration: built in code, refused on conflict ---
 
 
-def _create_probe(monkeypatch):
+def _create_probe(monkeypatch, *, bootstrap=False):
     """Stub everything `create` touches past the config choice and record the kind command."""
     seen: dict[str, object] = {}
 
@@ -845,13 +885,15 @@ def _create_probe(monkeypatch):
             seen["wait"] = argv[argv.index("--wait") + 1]
         return subprocess.CompletedProcess(argv, 0, "", "")
 
+    monkeypatch.setattr(cluster, "kind_environment", lambda settings: {})
     monkeypatch.setattr(cluster, "clusters", lambda settings: [])
     monkeypatch.setattr(cluster, "require_tool", lambda name, hint="": name)
     monkeypatch.setattr(cluster, "run", fake_run)
     monkeypatch.setattr(cluster, "start_nodes", lambda settings: None)
     monkeypatch.setattr(cluster, "start_registry", lambda settings: None)
     monkeypatch.setattr(cluster, "wait_for_api", lambda settings: None)
-    monkeypatch.setattr(cluster, "ensure_calico", lambda settings, created: None)
+    if not bootstrap:
+        monkeypatch.setattr(cluster, "ensure_calico", lambda settings: None)
     monkeypatch.setattr(cluster, "kube", lambda settings, *args, **kwargs: "")
     monkeypatch.setattr(cluster, "warn_on_policy_cni", lambda settings: None)
     return seen
@@ -881,14 +923,13 @@ def test_create_with_calico_builds_the_effective_config_in_code(monkeypatch):
     cluster.create(Settings(cni="calico"))
     assert seen["wait"] == "0s"
     assert seen["config"]["networking"] == {"disableDefaultCNI": True, "podSubnet": cluster.KIND_CALICO_POOL}
-    # The shipped settings are preserved; only the networking block is built.
-    assert seen["config"]["nodes"] == [{"role": "control-plane"}]
+    assert seen["config"]["nodes"] == [{"role": "control-plane", "labels": {cluster.CALICO_BOOTSTRAP: "pending"}}]
     assert seen["config"]["containerdConfigPatches"]
     # The temporary config is removed once the cluster exists.
     assert not seen["config_path"].exists()
 
 
-def test_create_with_calico_and_a_compliant_custom_config_uses_it_as_is(tmp_path, monkeypatch):
+def test_create_with_calico_preserves_custom_settings_and_marks_each_node(tmp_path, monkeypatch):
     custom = tmp_path / "kind.yaml"
     custom.write_text(
         "kind: Cluster\n"
@@ -898,13 +939,18 @@ def test_create_with_calico_and_a_compliant_custom_config_uses_it_as_is(tmp_path
         "  podSubnet: 192.168.0.0/16\n"
         "nodes:\n"
         "  - role: control-plane\n"
+        "    labels: {custom: value}\n"
+        "  - role: worker\n"
         "kubeadmConfigPatches:\n"
         "  - 'x'\n"
     )
     seen = _create_probe(monkeypatch)
     cluster.create(Settings(cni="calico", kind_config=str(custom)))
     assert seen["wait"] == "0s"
-    assert seen["config_path"] == custom
+    assert seen["config_path"] != custom
+    assert cluster.CALICO_BOOTSTRAP not in custom.read_text()
+    assert seen["config"]["nodes"][0]["labels"]["custom"] == "value"
+    assert all(node["labels"][cluster.CALICO_BOOTSTRAP] == "pending" for node in seen["config"]["nodes"])
     assert seen["config"]["kubeadmConfigPatches"] == ["x"]
 
 
@@ -916,7 +962,7 @@ def test_create_with_calico_and_a_custom_config_without_networking_sets_it(tmp_p
     assert seen["wait"] == "0s"
     assert seen["config_path"] != custom
     assert seen["config"]["networking"] == {"disableDefaultCNI": True, "podSubnet": cluster.KIND_CALICO_POOL}
-    assert seen["config"]["nodes"] == [{"role": "control-plane"}]
+    assert seen["config"]["nodes"][0]["role"] == "control-plane"
 
 
 def test_create_with_calico_and_a_config_that_keeps_the_default_cni_is_refused(tmp_path, monkeypatch):
@@ -1029,17 +1075,92 @@ def test_duration_arg_refuses_an_invalid_timeout_before_any_command_runs():
         cluster.duration_arg("1m 30s")
 
 
-def test_gateway_wait_uses_the_configured_deadline_and_prints_the_api_port(monkeypatch, capsys):
-    monkeypatch.setattr(openshell, "_free_port", lambda: 12345)
-    monkeypatch.setattr(openshell, "_health_port", lambda settings: 8081)
-    forward = Mock()
-    monkeypatch.setattr(openshell.subprocess, "Popen", forward)
+@pytest.mark.parametrize("duration", ["9223372036854775807ns", "+9223372036.854775807s", "2562047h47m16.854775807s"])
+def test_duration_arg_accepts_the_exact_go_limit(duration):
+    assert cluster.duration_arg(duration) == duration
+
+
+@pytest.mark.parametrize(
+    "duration",
+    [
+        "9223372036854775808ns",
+        "9223372036854775807ns1ns",
+        "9223372037",
+        "+9223372036.854775808s",
+        "2562047h47m16.854775808s",
+    ],
+)
+def test_overflow_is_refused_before_any_mutation(monkeypatch, duration):
+    settings = Settings(timeout=duration)
+    monkeypatch.setattr(cluster, "require_tool", Mock(side_effect=AssertionError))
+    monkeypatch.setattr(cluster, "require_kind_context", Mock(side_effect=AssertionError))
+    monkeypatch.setattr(openshell, "require_tool", Mock(side_effect=AssertionError))
+    for operation in (cluster.create, cluster.ensure_calico, deploy.deploy, openshell.install_openshell):
+        with pytest.raises(HarnessError, match="TIMEOUT"):
+            operation(settings)
+
+
+@pytest.fixture
+def gateway_forward(monkeypatch):
+    # Exercise the selector against a real pipe without invoking kubectl.
+    reader, writer = os.pipe()
+    with os.fdopen(reader, "rb") as stdout, os.fdopen(writer, "wb", buffering=0) as output:
+        forward = MagicMock()
+        forward.__enter__.return_value = forward
+        forward.stdout = stdout
+        forward.poll.return_value = None
+        popen = Mock(return_value=forward)
+        monkeypatch.setattr(openshell.subprocess, "Popen", popen)
+        monkeypatch.setattr(openshell, "_health_port", lambda settings: 8081)
+        yield popen, output
+
+
+def test_gateway_wait_uses_the_configured_deadline_and_prints_the_api_port(monkeypatch, capsys, gateway_forward):
+    popen, output = gateway_forward
+    output.write(b"Forwarding from 127.0.0.1:12345 -> 8081\n")
+    clock = _FakeClock()
+    monkeypatch.setattr(openshell, "time", clock)
+    popen.return_value.poll.side_effect = lambda: clock.sleep(1)
     poll = Mock(return_value={"healthz": '{"version":"0.1.12"}', "readyz": '{"version":"0.1.12"}'})
     monkeypatch.setattr(openshell, "poll_gateway_health", poll)
     openshell.wait_for_gateway(Settings(timeout="1m30s", openshell_release="custom"))
-    poll.assert_called_once_with("http://127.0.0.1:12345", 90)
-    assert "12345:8081" in forward.call_args.args[0]
+    poll.assert_called_once_with("http://127.0.0.1:12345", 89)
+    assert ":8081" in popen.call_args.args[0]
+    assert "--address=127.0.0.1" in popen.call_args.args[0]
+    assert popen.call_args.kwargs["stdout"] == subprocess.PIPE
     assert "port-forward service/custom 8080:grpc" in capsys.readouterr().out
+    popen.return_value.terminate.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "data", [b"", b"Forwarding from 127.0.0.1:12345 -> 8080\n", b"Forwarding from 0.0.0.0:12345 -> 8081\n"]
+)
+def test_gateway_never_probes_an_unconfirmed_listener(monkeypatch, gateway_forward, data):
+    popen, output = gateway_forward
+    output.write(data)
+    output.close()
+    monkeypatch.setattr(openshell, "poll_gateway_health", Mock(side_effect=AssertionError))
+    with pytest.raises(HarnessError, match="exited before reporting"):
+        openshell.wait_for_gateway(Settings())
+    popen.return_value.terminate.assert_called_once()
+
+
+def test_gateway_does_not_block_on_a_partial_binding_message(monkeypatch, gateway_forward):
+    popen, output = gateway_forward
+    output.write(b"Forwarding from 127.0.0.1:")
+    monkeypatch.setattr(openshell, "poll_gateway_health", Mock(side_effect=AssertionError))
+    with pytest.raises(HarnessError, match="within the timeout"):
+        openshell.wait_for_gateway(Settings(timeout="20ms"))
+    popen.return_value.terminate.assert_called_once()
+
+
+def test_gateway_rejects_responses_if_forward_exited_during_probes(monkeypatch, gateway_forward):
+    popen, output = gateway_forward
+    output.write(b"Forwarding from 127.0.0.1:12345 -> 8081\n")
+    popen.return_value.poll.side_effect = [None, 1]
+    monkeypatch.setattr(openshell, "poll_gateway_health", Mock(return_value={"readyz": "0.1.12"}))
+    with pytest.raises(HarnessError, match="exited during"):
+        openshell.wait_for_gateway(Settings())
 
 
 class _FakeClock:
@@ -1079,6 +1200,33 @@ def test_readyz_is_not_probed_after_the_deadline_expires_mid_round(monkeypatch):
     monkeypatch.setattr(openshell, "_get", fake_get)
     with pytest.raises(HarnessError, match="did not answer"):
         openshell.poll_gateway_health("http://gateway", 5)
+
+
+def test_poll_rejects_two_successes_if_readyz_returns_late(monkeypatch):
+    clock = _FakeClock()
+    monkeypatch.setattr(openshell, "time", clock)
+
+    def fake_get(url, deadline):
+        clock.now += 3
+        return 200, "{}"
+
+    monkeypatch.setattr(openshell, "_get", fake_get)
+    with pytest.raises(HarnessError, match="did not answer"):
+        openshell.poll_gateway_health("http://gateway", 5)
+
+
+def test_get_rejects_a_body_completed_after_the_attempt_cap(monkeypatch):
+    clock = _FakeClock()
+    monkeypatch.setattr(openshell, "time", clock)
+    monkeypatch.setattr(http.client, "HTTPConnection", Mock())
+    monkeypatch.setattr(http.client, "HTTPResponse", Mock(return_value=Mock(status=200)))
+
+    def late_body(response, deadline):
+        clock.now = deadline + 1
+        return b"ok"
+
+    monkeypatch.setattr(openshell, "_read_body", late_body)
+    assert openshell._get("http://gateway/readyz", clock.now + 60) is None
 
 
 def test_the_sleep_uses_only_the_time_left_before_the_deadline(monkeypatch):

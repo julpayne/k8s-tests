@@ -305,7 +305,7 @@ def openshell(settings: Settings, dry_run: bool) -> None:
 @cli.command("openshell-status")
 @click.pass_obj
 def openshell_status(settings: Settings) -> None:
-    """Show the Agent Sandbox controller, the OpenShell gateway and their versions."""
+    """Show controller and gateway resources, the gateway image and available Helm metadata."""
     openshell_ops.openshell_status(settings)
 
 

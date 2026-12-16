@@ -46,7 +46,7 @@ it. Every knob is a flag and an environment variable of the same name, so
 - a `trustyai-service-operator` checkout, passed as `--operator-repo`/`OPERATOR_REPO`.
   The TLS secrets Kind cannot issue are generated in-process (`cryptography` is a
   dependency)
-- `helm` 3.x with OCI registry support — only for the OpenShell gateway commands
+- `helm` with OCI registry support and `helm get metadata` for the OpenShell gateway commands
   (`k8s-tests openshell`, `openshell-status`, `openshell-uninstall`) and `up --openshell`;
   nothing else invokes Helm
 
@@ -338,7 +338,7 @@ Every one is a flag and an environment variable; `k8s-tests --help` lists them a
 | `OPENSHELL_CHART_VERSION` | `0.1.12` | Chart version; the gateway and the Go SDK are pinned to it |
 | `OPENSHELL_ALLOW_UNAUTHENTICATED` | `true` | Let a Kind cluster with no OIDC provider accept unauthenticated clients; set `false` to exercise the gateway's authentication |
 | `AGENT_SANDBOX_MANIFEST` | `…/agent-sandbox/releases/download/v1.0.14/sandbox.yaml` | Agent Sandbox controller and CRD manifest applied before the gateway; a pinned release, never `latest/download` |
-| `CNI` | `kindnet` | `kindnet` (NetworkPolicy is not enforced) or `calico` (a pinned manifest is applied to the new cluster; enforces it, for egress-denial checks) |
+| `CNI` | `kindnet` | `kindnet` (NetworkPolicy is not enforced) or `calico` (pinned manifest, verify enforcement with a traffic probe) |
 
 The LLM emulator's `EMULATOR_IMG`, `EMULATOR_NAMESPACE` and `EMULATOR_TOKEN` are
 documented under [LLM emulator](#llm-emulator).
@@ -546,13 +546,18 @@ OpenShift stack. Use Kind to iterate; use the target installation to qualify.
 
 ```sh
 k8s-tests openshell            # apply the Agent Sandbox manifest, then install the gateway (idempotent)
-k8s-tests openshell --dry-run  # print every command; touches nothing, no cluster or Helm needed
-k8s-tests openshell-status     # the Agent Sandbox controller, the gateway, and their reported versions
+k8s-tests openshell --dry-run  # print the install commands without a cluster or Helm
+k8s-tests openshell-status     # controller and gateway resources, gateway image, available Helm metadata
 k8s-tests openshell-uninstall  # remove the Helm release only
 k8s-tests up --openshell       # install after the operators (same as OPENSHELL=1)
 ```
 
-What it installs, in order: the Agent Sandbox controller and CRDs from a **pinned**
+Before installing, upgrading or uninstalling, the harness checks the selected
+context's API server and CA against the named Kind cluster. If a release exists,
+Helm metadata must match the requested name and namespace and identify the
+`openshell` chart. Unset `HELM_KUBEAPISERVER` so Helm uses the same context.
+
+The installation includes the Agent Sandbox controller and CRDs from a **pinned**
 release manifest (`AGENT_SANDBOX_MANIFEST`, `v1.0.14` — never `latest/download`), a
 `OPENSHELL_NAMESPACE` namespace, and the OpenShell gateway chart pinned to **`0.1.12`**
 (`OPENSHELL_CHART`, `oci://quay.io/ai-openshell/charts/openshell`, matching the Go SDK)
@@ -570,28 +575,38 @@ Read this before recording anything from it:
 
 - **NetworkPolicy is not enforced by kindnet.** The default cluster accepts the
   NetworkPolicies the gateway creates and ignores them, so egress-denial results from it
-  are meaningless. Use `CNI=calico` for any denial test: it creates the cluster with the
-  default CNI disabled and applies a pinned Calico manifest (v3.29.1), which enforces
-  them. The networking block is built in code from the one shipped Kind config, so there
-  is nothing to keep in step; a custom `KIND_CONFIG` keeps its other settings, and a
-  `networking` block that fights Calico (`disableDefaultCNI` not true, or a `podSubnet`
-  other than `192.168.0.0/16`), or a config that does not parse, is refused before
-  anything is created. A kindnet cluster cannot be switched after creation — `k8s-tests
-  down` first. Before applying Calico, the harness checks the selected context's
-  API server and CA against the named Kind cluster. Aliases for the same cluster work.
-  If Calico is absent on an existing cluster, recovery requires a pending bootstrap
-  annotation on `kube-system` and at least one node explicitly reporting its Ready
-  condition, with every reported value `False` —
-  `kubectl get nodes -o jsonpath='{range .items[*]}{.metadata.name}{"  "}{.status.conditions[?(@.type=="Ready")].status}{"\n"}{end}'`
-  must print `False` for each node it lists. A node whose status is `Unknown`, or one
-  with no Ready condition at all, prints `Unknown` or nothing and is not verified: a
-  pending marker and an unknown node status are insufficient, and the harness refuses
-  to install a second CNI.
-  `cluster` warns loudly when no policy-enforcing CNI (Calico or Cilium) is found; with
-  `CNI=calico`, verify enforcement with a curl probe pod before trusting it. With kindnet,
-  record functional results only, never isolation results.
-- **No SCC/PSA, SELinux/MCS, OVN, Audit, or namespace-UID allocation.** Kind cannot
-  reproduce an OpenShift denial and is more permissive by default.
+  are meaningless. For denial tests, create the cluster with `CNI=calico`. The harness
+  disables the default CNI and applies the pinned Calico manifest (v3.29.1).
+  Both `cluster` and `openshell` warn even when they find Calico or Cilium resources.
+  **Verify enforcement with a curl probe pod.** Confirm the destination is reachable,
+  apply an egress deny policy to the probe, check that the same request fails, then
+  remove the policy and confirm connectivity returns.
+- **Calico setup and recovery.** The harness preserves custom `KIND_CONFIG` settings
+  and rejects conflicting networking settings before creation. Calico requires
+  `disableDefaultCNI: true` and `podSubnet: 192.168.0.0/16`. Switching from kindnet
+  requires recreating the cluster. Before applying Calico, the harness checks the
+  context's API server and CA against Kind. Aliases for the same cluster work.
+
+  If API readiness or bootstrap fails, rerun the same command with `CNI=calico`.
+  Kind registers each node with a pending bootstrap label, which the harness clears
+  after rollout. If Calico is absent, every node must carry the pending label or
+  the cluster must have the older pending annotation on `kube-system`. At least
+  one node must be present and each must explicitly report `Ready=False`.
+  An unknown or missing condition blocks recovery.
+
+  Set `effective_context` to the exact context printed by the harness before its
+  API wait. The `--kube-context` flag overrides `KUBE_CONTEXT`, and the default
+  is `kind-<resolved Kind cluster name>`. Check for `False` on every line with
+
+  ```sh
+  kubectl --context "${effective_context:?set the context printed by the harness}" get nodes \
+    -o jsonpath='{range .items[*]}{.metadata.name}{"  "}{.status.conditions[?(@.type=="Ready")].status}{"\n"}{end}'
+  ```
+
+- **Admission policy.** Kind supports local Kubernetes Pod Security Admission
+  (PSA) checks using namespace labels and Pod Security Standards. It lacks
+  OpenShift Security Context Constraints (SCC) and cannot reproduce the target
+  cluster's admission policy, SELinux/MCS, OVN, audit or namespace UID allocation.
 - **Supervisor egress cannot be mitigated on Kind** ([RHAI-151053](https://redhat.atlassian.net/browse/RHAI-151053)).
   `AdminNetworkPolicy` and `EgressFirewall` are OpenShift/OVN-Kubernetes features; the
   "namespace default-deny alone fails preflight" and "verified higher-priority cluster
@@ -611,7 +626,7 @@ Read this before recording anything from it:
   What it can prove: install, upgrade idempotency and uninstall, gateway and controller
   health, the sandbox create→execute→delete API path, a bounded JSON exchange, PVC
   lifecycle mechanics, and NetworkPolicy egress denials and allows with `CNI=calico`.
-  What it cannot prove: OpenShift SCC/PSA denials, OVN-Kubernetes
+  What it cannot prove: the target cluster's SCC and PSA denials, OVN-Kubernetes
   `AdminNetworkPolicy`/`EgressFirewall` behaviour, RHCOS kernel behaviour, RHOAI operator
   integration, tenant isolation across projects on the target stack, or any of the epic's
   release decision gates. Record Kind results as development evidence only; the

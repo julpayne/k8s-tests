@@ -2,25 +2,27 @@
 
 Phase 1 of the sandboxed agent evaluation work (see the "OpenShell gateway (optional)"
 section of the README, `README.md#openshell-gateway-optional`, and the RHAI-151961
-epic). This is the development inner loop, not the evidence
-source: Kind's default CNI (kindnet) accepts NetworkPolicy objects but does not
-enforce them, and Kind has no SCC/PSA, SELinux/MCS, OVN, Audit, or OpenShift
-namespace-UID allocation. Record functional results from it, never isolation results,
-unless the cluster was created with `CNI=calico`.
+epic). Kind's default kindnet ignores NetworkPolicy. Verify enforcement with a
+traffic probe even when Calico is installed. Kind supports local Pod Security
+Admission (PSA) checks using namespace labels and Pod Security Standards. It
+does not provide OpenShift Security Context Constraints (SCC) or reproduce the
+target cluster's admission policy, SELinux/MCS, OVN, audit or UID allocation.
 
 `install_openshell` applies the pinned Agent Sandbox manifest, creates the sandbox
 namespace, and `helm upgrade --install`s the pinned OpenShell gateway chart
 (`oci://quay.io/ai-openshell/charts/openshell` at OPENSHELL_CHART_VERSION) with
 `workspaceMode=shared`, the release namespace as the sandbox namespace, and a
 StatefulSet workload. Idempotent: re-running performs the upgrade and re-verifies.
-`--dry-run` renders every command without a cluster or Helm.
+`--dry-run` renders the install commands without a cluster or Helm.
 """
 
 from __future__ import annotations
 
 import http.client
 import json
+import os
 import re
+import selectors
 import shlex
 import shutil
 import socket
@@ -29,7 +31,7 @@ import time
 import urllib.parse
 from collections.abc import Sequence
 
-from harness.cluster import duration_arg, kube, timeout_seconds, warn_on_policy_cni
+from harness.cluster import duration_arg, kube, require_kind_context, timeout_seconds, warn_on_policy_cni
 from harness.config import Settings
 from harness.shell import HarnessError, info, require_tool, run, warn
 
@@ -336,8 +338,9 @@ def _get(url: str, deadline: float) -> tuple[int, str] | None:
         response.fp.close()
         response.fp = _DeadlineResponseReader(sock, attempt_deadline)  # type: ignore[assignment]
         response.begin()  # the status line and the headers are read under the same deadline
-        body = _read_body(response, attempt_deadline)
-        return response.status, body.decode("utf-8", "replace")
+        body = _read_body(response, attempt_deadline).decode("utf-8", "replace")
+        _remaining(attempt_deadline)
+        return response.status, body
     except (http.client.HTTPException, OSError):
         # Connection refused while the port-forward is not up yet, a read that
         # did not finish before the deadline, and a gateway answering without a
@@ -357,21 +360,39 @@ def poll_gateway_health(base: str, seconds: float) -> dict[str, str]:
             # No /readyz probe begins after the deadline has passed.
             break
         readyz = _get(f"{base}/readyz", deadline)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
         if healthz and readyz and healthz[0] == 200 and readyz[0] == 200:
             return {"healthz": healthz[1], "readyz": readyz[1]}
-        remaining = deadline - time.monotonic()
-        if remaining > 0:
-            time.sleep(min(2, remaining))
+        time.sleep(min(2, remaining))
     raise HarnessError(
         f"the OpenShell gateway at {base} did not answer /healthz and /readyz with 200 "
         "within the timeout; check the gateway pod logs"
     )
 
 
-def _free_port() -> int:
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
+def _bound_port(forward: subprocess.Popen[bytes], port: int, deadline: float) -> int:
+    """Wait for this kubectl to announce its loopback listener without blocking on a partial line."""
+    assert forward.stdout is not None
+    data = b""
+    with selectors.DefaultSelector() as selector:
+        selector.register(forward.stdout, selectors.EVENT_READ)
+        while (remaining := deadline - time.monotonic()) > 0:
+            if not selector.select(min(remaining, 60)):
+                continue
+            chunk = forward.stdout.read1(4096)
+            if not chunk:
+                raise HarnessError("kubectl port-forward exited before reporting a bound address")
+            data += chunk
+            while b"\n" in data:
+                line, _, data = data.partition(b"\n")
+                match = re.fullmatch(rb"Forwarding from 127[.]0[.]0[.]1:([0-9]{1,5}) -> %d" % port, line.strip())
+                if match and 0 < (local := int(match[1])) <= 65535:
+                    if forward.poll() is not None:
+                        raise HarnessError("kubectl port-forward exited before the gateway check")
+                    return local
+    raise HarnessError("kubectl port-forward did not report a bound address within the timeout")
 
 
 def _health_port(settings: Settings) -> int:
@@ -424,6 +445,18 @@ def check_reported_version(bodies: dict[str, str], expected: str) -> str:
     )
 
 
+def _forward_command(settings: Settings, port: int) -> list[str]:
+    return _kube_command(
+        settings,
+        "-n",
+        settings.openshell_namespace,
+        "port-forward",
+        f"statefulset/{settings.openshell_release}",
+        f":{port}",
+        "--address=127.0.0.1",
+    )
+
+
 def wait_for_gateway(settings: Settings) -> str:
     """Wait for the gateway, poll its health endpoints and report the version.
 
@@ -432,28 +465,20 @@ def wait_for_gateway(settings: Settings) -> str:
     starts — exercise one sandbox before trusting sandbox results.
     """
     port = _health_port(settings)
-    local = _free_port()
-    forward = subprocess.Popen(
-        _kube_command(
-            settings,
-            "-n",
-            settings.openshell_namespace,
-            "port-forward",
-            f"statefulset/{settings.openshell_release}",
-            f"{local}:{port}",
-        ),
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
-    try:
-        bodies = poll_gateway_health(f"http://127.0.0.1:{local}", timeout_seconds(settings.timeout))
-        version = check_reported_version(bodies, settings.openshell_chart_version)
-    finally:
-        forward.terminate()
+    deadline = time.monotonic() + timeout_seconds(settings.timeout)
+    with subprocess.Popen(_forward_command(settings, port), stdout=subprocess.PIPE) as forward:
         try:
-            forward.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            forward.kill()
+            local = _bound_port(forward, port, deadline)
+            bodies = poll_gateway_health(f"http://127.0.0.1:{local}", deadline - time.monotonic())
+            if forward.poll() is not None:
+                raise HarnessError("kubectl port-forward exited during the gateway check")
+            version = check_reported_version(bodies, settings.openshell_chart_version)
+        finally:
+            forward.terminate()
+            try:
+                forward.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                forward.kill()
     info(
         f"OpenShell gateway {settings.openshell_release} is ready in namespace "
         f"{settings.openshell_namespace} (version {version})"
@@ -484,8 +509,8 @@ def _helm_command(settings: Settings, dry_run: bool, helm: str, *args: object) -
 def install_openshell(settings: Settings, *, dry_run: bool = False) -> None:
     """Install the Agent Sandbox controller and the pinned OpenShell gateway chart.
 
-    Idempotent: re-running performs the upgrade and re-verifies. On a dry run every
-    command is printed and nothing is touched — no cluster, no Helm.
+    Re-running performs the upgrade and re-verifies. A dry run prints the install
+    commands without contacting a cluster or running Helm.
     """
     # Refuse an invalid TIMEOUT before anything is printed or applied, and reuse the
     # validated duration for every wait this install issues.
@@ -494,8 +519,9 @@ def install_openshell(settings: Settings, *, dry_run: bool = False) -> None:
         helm = "helm"
         info("dry run: printing the commands without a cluster or Helm")
     else:
-        helm = require_tool("helm", "install helm 3 with OCI registry support to install the OpenShell gateway")
+        helm = require_tool("helm", "install helm with OCI and get metadata support to install the OpenShell gateway")
         require_tool(settings.kubectl, "install kubectl, or set KUBECTL to its path")
+        _require_openshell_target(settings, helm)
         require_server_version(settings)
         require_default_storage_class(settings)
         warn_on_policy_cni(settings)
@@ -585,16 +611,7 @@ def install_openshell(settings: Settings, *, dry_run: bool = False) -> None:
 
     if dry_run:
         print(
-            _command_text(
-                _kube_command(
-                    settings,
-                    "-n",
-                    settings.openshell_namespace,
-                    "port-forward",
-                    f"statefulset/{settings.openshell_release}",
-                    f"<local>:{GATEWAY_HEALTH_PORT}",
-                )
-            )
+            _command_text(_forward_command(settings, GATEWAY_HEALTH_PORT))
             + f"  # poll /healthz and /readyz, expect version {settings.openshell_chart_version}"
         )
         info("dry run: nothing was installed")
@@ -603,7 +620,7 @@ def install_openshell(settings: Settings, *, dry_run: bool = False) -> None:
 
 
 def openshell_status(settings: Settings) -> None:
-    """What is running: the Agent Sandbox controller, the gateway and its reported version."""
+    """Show controller and gateway resources, the gateway image and available Helm metadata."""
     namespace = settings.openshell_namespace
     reads = (
         ("-n", AGENT_SANDBOX_NAMESPACE, "get", "deployment,pods", "-l", f"app={AGENT_SANDBOX_DEPLOYMENT}"),
@@ -642,15 +659,32 @@ def openshell_status(settings: Settings) -> None:
         print(listing.stdout.strip())
 
 
-def _release_not_found(result: subprocess.CompletedProcess[str]) -> bool:
-    """Whether `helm status` confirmed the release does not exist.
-
-    Helm reports a missing release as `release: not found`; any other failure - an
-    unreachable cluster, rejected credentials, a broken context - says nothing about
-    whether the release exists.
-    """
-    combined = f"{result.stdout or ''}\n{result.stderr or ''}"
-    return re.search(r"release[^\n]*not found", combined, re.IGNORECASE) is not None
+def _require_openshell_target(settings: Settings, helm: str) -> bool:
+    """Verify the Kind target and return whether the OpenShell release exists."""
+    require_kind_context(settings)
+    # Helm can override the server even with an explicit --kube-context.
+    if os.environ.get("HELM_KUBEAPISERVER"):
+        raise HarnessError("unset HELM_KUBEAPISERVER to use the verified Kind context")
+    release = settings.openshell_release
+    namespace = settings.openshell_namespace
+    result = run(
+        _helm_argv(settings, helm, "get", "metadata", release, "--namespace", namespace, "-o", "json"),
+        capture=True,
+        check=False,
+    )
+    if result.returncode:
+        detail = (result.stderr or result.stdout or "").strip()
+        if re.search(r"\brelease: not found\s*$", detail, re.IGNORECASE):
+            return False
+        raise HarnessError(f"helm get metadata failed for release {release} in namespace {namespace}: {detail}")
+    try:
+        metadata = json.loads(result.stdout)
+    except ValueError:
+        metadata = None
+    expected = {"name": release, "namespace": namespace, "chart": "openshell"}
+    if not isinstance(metadata, dict) or any(metadata.get(key) != value for key, value in expected.items()):
+        raise HarnessError(f"cannot verify release {release} in namespace {namespace} belongs to the OpenShell chart")
+    return True
 
 
 def uninstall_openshell(settings: Settings) -> None:
@@ -659,14 +693,10 @@ def uninstall_openshell(settings: Settings) -> None:
     The namespace, its PVCs and the cluster-scoped Agent Sandbox controller and
     CRDs remain; deleting the cluster removes everything.
     """
-    helm = require_tool("helm", "install helm 3 with OCI registry support to remove the OpenShell release")
+    helm = require_tool("helm", "install helm with get metadata support to remove the OpenShell release")
     namespace = settings.openshell_namespace
-    status = run(
-        _helm_argv(settings, helm, "status", settings.openshell_release, "--namespace", namespace),
-        capture=True,
-        check=False,
-    )
-    if status.returncode == 0:
+    timeout = duration_arg(settings.timeout)
+    if _require_openshell_target(settings, helm):
         info(f"uninstalling the OpenShell release {settings.openshell_release} from namespace {namespace}")
         run(
             _helm_argv(
@@ -678,17 +708,11 @@ def uninstall_openshell(settings: Settings) -> None:
                 namespace,
                 "--wait",
                 "--timeout",
-                duration_arg(settings.timeout),
+                timeout,
             )
         )
-    elif _release_not_found(status):
-        info(f"OpenShell release {settings.openshell_release} is not installed in namespace {namespace}")
     else:
-        detail = (status.stderr or status.stdout or "").strip()
-        raise HarnessError(
-            f"helm status failed for release {settings.openshell_release} in namespace {namespace} "
-            f"(exit status {status.returncode})" + (f": {detail}" if detail else "")
-        )
+        info(f"OpenShell release {settings.openshell_release} is not installed in namespace {namespace}")
     warn(f"namespace {namespace} and its PVCs are left in place; delete the namespace to remove them")
     warn(
         "the Agent Sandbox controller and CRDs are cluster-scoped and left in place; "
