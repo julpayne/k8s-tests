@@ -18,6 +18,7 @@ from utilities.upgrade import (
     Operator,
     Resource,
     Snapshot,
+    SnapshotError,
     Workload,
     describe_resource,
     describe_workload,
@@ -566,6 +567,27 @@ def test_the_snapshot_path_is_absolute_so_another_directory_reads_the_same_file(
     assert path.is_absolute()
     assert path.name == "upgrade.json"
     assert Settings(upgrade_snapshot_file=str(tmp_path / "x.json")).upgrade_snapshot_path == tmp_path / "x.json"
+
+
+def test_a_missing_snapshot_is_not_an_error(tmp_path: Path) -> None:
+    assert Snapshot.load(tmp_path / "absent.json") is None
+
+
+def test_a_snapshot_that_is_not_valid_json_is_an_error(tmp_path: Path) -> None:
+    """An unreadable record must fail the comparison, not let the checks skip and pass."""
+    path = tmp_path / "upgrade-before.json"
+    path.write_text('{"captured_at": "2026')
+
+    with pytest.raises(SnapshotError, match="not valid JSON"):
+        Snapshot.load(path)
+
+
+def test_a_snapshot_that_is_not_an_object_is_an_error(tmp_path: Path) -> None:
+    path = tmp_path / "upgrade-before.json"
+    path.write_text('["not", "a", "snapshot"]')
+
+    with pytest.raises(SnapshotError, match="not a JSON object"):
+        Snapshot.load(path)
 
 
 def test_a_workload_of_every_kind_is_recorded() -> None:

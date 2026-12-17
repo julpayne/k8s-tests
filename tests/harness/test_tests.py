@@ -129,6 +129,17 @@ def test_the_upgrade_section_without_a_snapshot_keeps_the_environment(tmp_path):
     assert tests.settings_for_upgrade(settings) == settings
 
 
+def test_the_upgrade_section_refuses_an_unreadable_snapshot(tmp_path):
+    """A record that cannot be parsed must fail the run, not quietly skip the comparison."""
+    from utilities.upgrade import SnapshotError
+
+    path = tmp_path / "upgrade-before.json"
+    path.write_text("{truncated")
+
+    with pytest.raises(HarnessError, match="not valid JSON"):
+        tests.settings_for_upgrade(Settings(upgrade_snapshot_file=str(path), tag="dev"))
+
+
 def test_a_report_named_outright_wins():
     _, report = tests.pytest_arguments(
         Settings(), section="adapters", marker=None, select=(), report="/tmp/somewhere.html"

@@ -45,6 +45,16 @@ SURVIVAL_MARKER = "upgrade_survival"
 
 TRUE_CONDITION = "True"
 
+
+class SnapshotError(ValueError):
+    """The upgrade snapshot exists but cannot be read as one.
+
+    Raised instead of returning None so a requested comparison cannot quietly skip itself:
+    a run whose survival checks all skip because the record was unreadable reports success
+    without having checked anything. A missing snapshot stays None - that is a plain run.
+    """
+
+
 # The conditions where `True` is the bad outcome. Everything else - `Ready`, `Available`,
 # `ProvisioningSucceeded` - reads the other way round. Without this, the rule below would
 # call an operand that became `Degraded=True` unchanged, because `Degraded` was not `True`
@@ -392,14 +402,26 @@ class Snapshot:
 
     @classmethod
     def load(cls, path: pathlib.Path | None = None) -> Snapshot | None:
-        """Read the snapshot at `path`, or None when no seed run has written one."""
+        """Read the snapshot at `path`, or None when no seed run has written one.
+
+        A file that is there but is not a readable snapshot - unreadable, truncated, or not
+        a JSON object - is an input error rather than the same as no snapshot, and raises
+        SnapshotError: the survival checks would otherwise skip and the run would report
+        success without comparing anything.
+        """
         location = path or snapshot_file()
         try:
-            payload = json.loads(location.read_text())
-        except (OSError, json.JSONDecodeError):
+            text = location.read_text()
+        except FileNotFoundError:
             return None
+        except OSError as exc:
+            raise SnapshotError(f"the upgrade snapshot at {location} cannot be read: {exc}") from exc
+        try:
+            payload = json.loads(text)
+        except json.JSONDecodeError as exc:
+            raise SnapshotError(f"the upgrade snapshot at {location} is not valid JSON: {exc}") from exc
         if not isinstance(payload, dict):
-            return None
+            raise SnapshotError(f"the upgrade snapshot at {location} is not a JSON object, so it is not a snapshot")
         return cls.from_json(payload)
 
     def write(self, path: pathlib.Path | None = None) -> pathlib.Path:
@@ -437,6 +459,7 @@ __all__ = [
     "SNAPSHOT_VAR",
     "SURVIVAL_MARKER",
     "Snapshot",
+    "SnapshotError",
     "TRUE_CONDITION",
     "UPGRADE_MARKER",
     "Workload",

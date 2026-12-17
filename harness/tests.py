@@ -24,7 +24,13 @@ from harness import resources
 from harness.config import Settings, is_deployed_record, record_values
 from harness.shell import HarnessError, info, run
 from utilities.trustyai import MODULE_OPERATOR_DEPLOYMENT, WORKLOAD_OPERATOR_DEPLOYMENT
-from utilities.upgrade import SEED_MARKER, SURVIVAL_MARKER, UPGRADE_MARKER, Snapshot
+from utilities.upgrade import (
+    SEED_MARKER,
+    SURVIVAL_MARKER,
+    UPGRADE_MARKER,
+    Snapshot,
+    SnapshotError,
+)
 
 SECTIONS = (
     "standard",
@@ -228,7 +234,7 @@ def settings_for_upgrade(settings: Settings) -> Settings:
     `--section upgrade` - after a rebuild, or on a host whose TAG has moved on - would
     otherwise compare the cluster against images this run never built.
     """
-    state = Snapshot.load(settings.upgrade_snapshot_path)
+    state = _load_snapshot_for_comparison(settings.upgrade_snapshot_path)
     if state is None:
         return settings
     updates = {field: target for name, field in OPERATOR_IMAGE_FIELDS.items() if (target := state.target(name))}
@@ -237,6 +243,18 @@ def settings_for_upgrade(settings: Settings) -> Settings:
     recorded = ", ".join(f"{name}={image}" for name, image in updates.items())
     info(f"comparing against the images the upgrade recorded: {recorded}")
     return settings.with_updates(**updates)
+
+
+def _load_snapshot_for_comparison(path: Path) -> Snapshot | None:
+    """The snapshot to compare against, refusing the run when the record is unreadable.
+
+    A missing snapshot is a plain run; one that is there but cannot be parsed is an input
+    error the caller has to see rather than a comparison that quietly never happens.
+    """
+    try:
+        return Snapshot.load(path)
+    except SnapshotError as exc:
+        raise HarnessError(str(exc)) from exc
 
 
 def run_tests(

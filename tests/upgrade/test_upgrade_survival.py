@@ -41,6 +41,7 @@ from utilities.trustyai import (
 from utilities.upgrade import (
     Resource,
     Snapshot,
+    SnapshotError,
     Workload,
     describe_resource,
     describe_workload,
@@ -67,8 +68,15 @@ NOT_RUNNING_REASONS = ("CrashLoopBackOff", "ImagePullBackOff", "ErrImagePull", "
 
 @pytest.fixture(scope="module")
 def before() -> Snapshot:
-    """The snapshot the upgrade wrote before it applied the new operator."""
-    state = load_snapshot()
+    """The snapshot the upgrade wrote before it applied the new operator.
+
+    A snapshot that is there but cannot be read fails the run rather than skipping it: a
+    comparison that silently never happened would report success.
+    """
+    try:
+        state = load_snapshot()
+    except SnapshotError as exc:
+        pytest.fail(str(exc), pytrace=False)
     if state is None:
         pytest.skip(
             f"no upgrade snapshot at {snapshot_file()}: these checks compare the cluster against what the previous "
