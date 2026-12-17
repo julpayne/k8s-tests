@@ -49,7 +49,7 @@ TRUE_CONDITION = "True"
 # `ProvisioningSucceeded` - reads the other way round. Without this, the rule below would
 # call an operand that became `Degraded=True` unchanged, because `Degraded` was not `True`
 # before the upgrade and something only fails when a `True` goes away.
-BAD_WHEN_TRUE = frozenset({"Degraded", "Stalled", "Error"})
+BAD_WHEN_TRUE = frozenset({"Degraded", "MonitoringDegraded", "Stalled", "Error"})
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 DEFAULT_SNAPSHOT = REPO_ROOT / "reports" / "upgrade-before.json"

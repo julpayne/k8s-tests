@@ -641,6 +641,23 @@ def test_an_operand_that_was_already_degraded_is_not_a_regression() -> None:
     assert resource_regressions(was, current) == []
 
 
+def test_an_operand_that_became_monitoring_degraded_is_a_failure() -> None:
+    """The seed check requires `MonitoringDegraded=False`, so it reads the other way round too."""
+    was = _resource("evalhub", conditions={"MonitoringDegraded": "False"})
+    current = _resource("evalhub", conditions={"MonitoringDegraded": "True"})
+
+    assert resource_regressions(was, current) == [
+        "EvalHub tenant/evalhub condition MonitoringDegraded was False, now True"
+    ]
+
+
+def test_monitoring_degraded_recovering_is_not_a_regression() -> None:
+    was = _resource("evalhub", conditions={"MonitoringDegraded": "True"})
+    current = _resource("evalhub", conditions={"MonitoringDegraded": "False"})
+
+    assert resource_regressions(was, current) == []
+
+
 def test_a_spec_field_the_new_version_dropped_is_a_failure() -> None:
     """The regression an upgrade exists to find: the object is fine, one of its fields is gone."""
     was = _resource("service", spec={"spec.schedule": '"5m"', "spec.storage.format": '"pvc"'})
