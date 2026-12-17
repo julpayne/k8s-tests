@@ -201,8 +201,13 @@ def test_the_operators_run_the_images_the_upgrade_built(
             problems.append(f"{name} runs {running}, expected the image this upgrade built ({expected})")
         if was is None:
             LOGGER.info("%s was not deployed before and runs %s", name, running)
-        elif was.image == running:
+        elif was.image == running and expected and expected != was.image:
+            # `refuse_a_no_op` accepts an upgrade that retargets only one operator, so an
+            # operator whose recorded target is the image it already ran has not failed to
+            # move: there was nothing to move it to.
             problems.append(f"{name} still runs {running}, the image the previous operator ran")
+        else:
+            LOGGER.info("%s runs the image the upgrade recorded for it", name)
 
     assert not problems, "the upgrade did not move the operators: " + "; ".join(problems)
 
