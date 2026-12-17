@@ -28,8 +28,8 @@ import pytest
 from kubernetes import client
 from kubernetes.client.exceptions import ApiException
 from kubernetes.dynamic import DynamicClient
-from kubernetes.dynamic.exceptions import ResourceNotFoundError
 
+from utilities.evalhub import EVALHUB_CRD_NAME
 from utilities.kube import assert_deployment_healthy
 from utilities.trustyai import (
     MODULE_IMAGE_VAR,
@@ -38,6 +38,7 @@ from utilities.trustyai import (
     WORKLOAD_OPERATOR_DEPLOYMENT,
     expected_image_from_env,
 )
+from utilities.trustyai_service import CRD_NAME as SERVICE_CRD_NAME
 from utilities.upgrade import (
     Resource,
     Snapshot,
@@ -56,8 +57,11 @@ LOGGER = logging.getLogger(__name__)
 pytestmark = [pytest.mark.upgrade_survival]
 
 # The operand kinds whose readiness was recorded and whose other served version the
-# conversion webhooks have to keep answering for.
-CONVERTED_KINDS = ("EvalHub", "TrustyAIService")
+# conversion webhooks have to keep answering for, and the CRD that serves each one.
+CONVERTED_CRDS = {
+    "EvalHub": EVALHUB_CRD_NAME,
+    "TrustyAIService": SERVICE_CRD_NAME,
+}
 
 # The reasons a container is not running its image. A `Pending` or `Succeeded` pod is not
 # a failure - an LMEvalJob check holds its pod out of the scheduler, and a finished job pod
@@ -274,26 +278,34 @@ def test_the_kept_workloads_are_healthy(
         )
 
 
-@pytest.mark.parametrize("kind", CONVERTED_KINDS)
+@pytest.mark.parametrize("kind", sorted(CONVERTED_CRDS))
 def test_the_reapplied_crds_still_convert_the_kept_operands(
-    before: Snapshot, kind: str, dynamic_client: DynamicClient
+    before: Snapshot, kind: str, dynamic_client: DynamicClient, api_client: client.ApiClient
 ) -> None:
     """The operands still read back through `v1alpha1`, so the upgraded conversion webhooks work.
 
     An upgrade replaces both the CRD and the operator that serves its conversion webhook,
     and a webhook pointed at a certificate the new pods do not trust answers every read
     with an error. Reading a kept object through the second served version is what
-    catches that, and it is the read a conversion webhook exists for.
+    catches that, and it is the read a conversion webhook exists for. A replacement CRD
+    that stops serving v1alpha1 is a failure, not a skip: the component checks require
+    both versions of every supported release, so an upgrade that drops one has lost
+    API the previous operator's clients still speak.
     """
     kept = [resource for resource in before.resources if resource.kind == kind]
     if not kept:
         pytest.skip(f"the previous operator created no {kind}, so there is nothing to compare")
+    crd_name = CONVERTED_CRDS[kind]
+    crd = client.ApiextensionsV1Api(api_client).read_custom_resource_definition(name=crd_name)
+    served = sorted(version.name for version in crd.spec.versions or [] if version.served)
+    LOGGER.info("%s serves %s", crd_name, served)
+    assert "v1alpha1" in served, (
+        f"{crd_name} stopped serving v1alpha1: served versions are {served}, and the kept operands "
+        "can no longer be read through the version their conversion webhook exists for"
+    )
     problems: list[str] = []
     for resource in kept:
-        try:
-            as_alpha = _read(dynamic_client, resource, api_version="trustyai.opendatahub.io/v1alpha1")
-        except ResourceNotFoundError:
-            pytest.skip(f"{resource.kind} serves no v1alpha1 on this cluster")
+        as_alpha = _read(dynamic_client, resource, api_version="trustyai.opendatahub.io/v1alpha1")
         uid = str((as_alpha.get("metadata") or {}).get("uid") or "")
         if resource.uid and uid != resource.uid:
             problems.append(f"{resource.key} reads back as uid {uid} through v1alpha1")
