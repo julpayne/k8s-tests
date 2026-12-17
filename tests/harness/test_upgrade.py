@@ -761,3 +761,28 @@ def test_a_spec_leaf_is_indexed_so_one_changed_entry_is_one_path() -> None:
     assert leaves["spec.containers[0].name"] == '"a"'
     assert leaves["spec.containers[0].args[0]"] == '"-x"'
     assert leaves["spec.containers[1].name"] == '"b"'
+
+
+def test_a_scaled_to_zero_workload_records_zero_replicas() -> None:
+    """`0` is a replica count, not a missing one: `or 1` would invent a desired replica."""
+    item = {
+        "kind": "Deployment",
+        "metadata": {"name": "evalhub", "namespace": "tenant"},
+        "spec": {"replicas": 0},
+        "status": {},
+    }
+
+    workload = describe_workload(item)
+
+    assert (workload.desired, workload.ready) == (0, 0)
+    assert workload.healthy
+
+
+def test_a_zero_replica_count_survives_the_json_round_trip() -> None:
+    snapshot = Snapshot(workloads=(_workload("evalhub", desired=0, ready=0),))
+
+    read_back = Snapshot.from_json(snapshot.to_json()).workload("Deployment tenant/evalhub")
+
+    assert read_back is not None
+    assert (read_back.desired, read_back.ready) == (0, 0)
+    assert read_back.healthy

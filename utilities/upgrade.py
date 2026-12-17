@@ -78,6 +78,16 @@ def _int(value: Any) -> int | None:
     return value if isinstance(value, int) else None
 
 
+def _counted(value: Any, default: int) -> int:
+    """The replica count as recorded, defaulting only when the field is absent.
+
+    An explicit `0` is a scaled-to-zero workload, not a missing count: `or 1` would turn
+    it into a one-replica Deployment that reads back as short of its desired replicas.
+    """
+    counted = _int(value)
+    return counted if counted is not None else default
+
+
 def _conditions(item: dict[str, Any]) -> dict[str, str]:
     """The object's status conditions as type -> status, which is the part a check reads."""
     status = item.get("status") or {}
@@ -198,8 +208,8 @@ def describe_workload(item: dict[str, Any], kind: str = "", namespace: str = "")
         namespace=str(metadata.get("namespace") or namespace),
         name=str(metadata.get("name") or ""),
         uid=str(metadata.get("uid") or ""),
-        desired=_int(spec.get("replicas")) or 1,
-        ready=_int(status.get("readyReplicas")) or 0,
+        desired=_counted(spec.get("replicas"), 1),
+        ready=_counted(status.get("readyReplicas"), 0),
         images=tuple(str(container.get("image")) for container in containers if isinstance(container, dict)),
     )
 
@@ -364,8 +374,8 @@ class Snapshot:
                     namespace=str(item.get("namespace") or ""),
                     name=str(item.get("name") or ""),
                     uid=str(item.get("uid") or ""),
-                    desired=_int(item.get("desired")) or 1,
-                    ready=_int(item.get("ready")) or 0,
+                    desired=_counted(item.get("desired"), 1),
+                    ready=_counted(item.get("ready"), 0),
                     images=tuple(str(image) for image in item.get("images") or []),
                 )
                 for item in payload.get("workloads") or []
