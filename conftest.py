@@ -25,7 +25,7 @@ from utilities.release import RELEASE_MARKER, RELEASE_OPTION, RELEASE_VAR, decla
 from utilities.release import applies as release_applies
 from utilities.release import describe as describe_release
 from utilities.release import parse as parse_release
-from utilities.upgrade import Snapshot, load_snapshot
+from utilities.upgrade import SURVIVAL_MARKER, Snapshot, SnapshotError, load_snapshot
 
 LOGGER = logging.getLogger(__name__)
 
@@ -180,7 +180,12 @@ def dynamic_client(api_client: client.ApiClient) -> DynamicClient:
 
 
 @pytest.fixture(scope="session", autouse=True)
-def report_target(clients: tuple[client.CoreV1Api, client.AppsV1Api], kube_context: str, namespace: str) -> None:
+def report_target(
+    clients: tuple[client.CoreV1Api, client.AppsV1Api],
+    kube_context: str,
+    namespace: str,
+    request: pytest.FixtureRequest,
+) -> None:
     """Log what the session is pointed at, so the report says where it ran."""
     core_client, _ = clients
     LOGGER.info(
@@ -197,15 +202,19 @@ def report_target(clients: tuple[client.CoreV1Api, client.AppsV1Api], kube_conte
             "release: not declared; set OPERATOR_RELEASE (or %s) to gate the checks by release",
             RELEASE_OPTION,
         )
-    upgraded = load_snapshot()
-    if upgraded is not None:
-        LOGGER.info(
-            "upgrade: %s -> %s; %d resource(s) and %d workload(s) the previous operator created are being compared",
-            upgraded.operator_images() or "no recorded operator",
-            upgraded.tag or "an unrecorded tag",
-            len(upgraded.resources),
-            len(upgraded.workloads),
-        )
+    if _comparing_survival(request.session):
+        try:
+            upgraded = load_snapshot()
+        except SnapshotError as exc:
+            pytest.fail(str(exc), pytrace=False)
+        if upgraded is not None:
+            LOGGER.info(
+                "upgrade: %s -> %s; %d resource(s) and %d workload(s) the previous operator created are being compared",
+                upgraded.operator_images() or "no recorded operator",
+                upgraded.tag or "an unrecorded tag",
+                len(upgraded.resources),
+                len(upgraded.workloads),
+            )
     if keep_resources():
         LOGGER.warning(
             "KEEP_RESOURCES is set: teardown will leave the EvalHub instance, its tenant namespace, the "
@@ -378,9 +387,15 @@ def pytest_html_results_summary(
     blocks = [describe(scope) for scope in (*SCOPE_MARKERS, SCOPE_UNMARKED) if counts.get(scope)]
     if blocks:
         prefix.append(f'<p class="col-scope-summary">Grouped by scope: {"; ".join(blocks)}</p>')
-    upgraded = load_snapshot()
-    if upgraded is not None:
-        prefix.append(_upgrade_summary(upgraded))
+    if _comparing_survival(session):
+        try:
+            upgraded = load_snapshot()
+        except SnapshotError:
+            # The run has already failed on the unreadable record; the report need not
+            # repeat it, and a hook that raised would cost the report its summary.
+            upgraded = None
+        if upgraded is not None:
+            prefix.append(_upgrade_summary(upgraded))
     if keep_resources():
         prefix.append(
             '<p class="col-keep-resources">KEEP_RESOURCES is set: the namespaces, the LLM emulator and the job '
@@ -388,6 +403,18 @@ def pytest_html_results_summary(
             "ones. A re-run finds them again - the instance keeps reconciling every tenant-labelled namespace, "
             "so delete them first if you want a clean run.</p>"
         )
+
+
+def _comparing_survival(session: pytest.Session) -> bool:
+    """Whether this session selected the survival checks that read the upgrade snapshot.
+
+    A snapshot a previous upgrade run wrote stays on disk, so its presence alone cannot
+    mean the current run compares against it: the standard section excludes the survival
+    checks, and a report or log that said "Upgrade run" over them would claim comparisons
+    that never ran. `--section upgrade` selects them on purpose, reusing the snapshot
+    without upgrading again, so it still reports.
+    """
+    return any(item.get_closest_marker(SURVIVAL_MARKER) for item in session.items)
 
 
 def _upgrade_summary(upgraded: Snapshot) -> str:
