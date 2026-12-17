@@ -314,6 +314,25 @@ def test_the_reapplied_crds_still_convert_the_kept_operands(
     assert not problems, "the conversion webhooks do not serve the kept operands: " + "; ".join(problems)
 
 
+def _waiting_reasons(pod: client.V1Pod) -> list[str]:
+    """Why the pod's containers are not running, from both container lists.
+
+    An image that cannot be pulled shows up in `init_container_statuses` while
+    `container_statuses` is empty or reports `PodInitializing`, and standalone and Job
+    pods have no recorded Deployment whose readiness would catch it.
+    """
+    reasons: list[str] = []
+    for statuses in (pod.status.container_statuses or [], pod.status.init_container_statuses or []):
+        for status in statuses or []:
+            if (
+                status.state is not None
+                and status.state.waiting is not None
+                and status.state.waiting.reason in NOT_RUNNING_REASONS
+            ):
+                reasons.append(status.state.waiting.reason)
+    return reasons
+
+
 def test_a_namespace_that_had_pods_still_has_running_ones(before: Snapshot, core_client: client.CoreV1Api) -> None:
     """Every namespace that held pods still holds them, and none is stuck pulling or crashing."""
     namespaces = {namespace: count for namespace, count in before.pods.items() if count}
@@ -328,13 +347,7 @@ def test_a_namespace_that_had_pods_still_has_running_ones(before: Snapshot, core
         for pod in pods:
             if pod.metadata.deletion_timestamp is not None:
                 continue
-            reasons = [
-                status.state.waiting.reason
-                for status in pod.status.container_statuses or []
-                if status.state is not None
-                and status.state.waiting is not None
-                and status.state.waiting.reason in NOT_RUNNING_REASONS
-            ]
+            reasons = _waiting_reasons(pod)
             if reasons:
                 problems.append(f"pod {namespace}/{pod.metadata.name} is waiting: {', '.join(reasons)}")
 
