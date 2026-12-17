@@ -342,9 +342,12 @@ def upgrade(settings: Settings, *, verify: bool = True) -> Settings:
     # The images the checks compare against come from the environment, so anything this
     # run spawns after the tag change has to see the new references.
     planned.export()
-    retire_previous_operator(planned, before)
     image_ops.build_load_path_images(planned)
     image_ops.load(planned)
+    # The previous operator is retired only now, after the images it is replaced by are
+    # built and loaded: a build failure must leave the running stack as it was, or a
+    # retry finds neither operator and has nothing to upgrade.
+    retire_previous_operator(planned, before)
     deploy_ops.deploy(planned)
     if verify:
         verify_images(planned)

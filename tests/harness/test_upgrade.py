@@ -423,6 +423,27 @@ def test_the_upgrade_builds_loads_and_deploys_under_the_new_tag(
     assert written and written[0] is before
 
 
+def test_a_single_to_modular_upgrade_retires_the_operator_after_the_images_are_loaded(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A build failure must leave the previous operator running, or a retry has nothing to upgrade."""
+    checkout = _checkout(tmp_path / "modular")
+    before = _state(operators={WORKLOAD: "localhost/trustyai-service-operator:dev"})
+    calls: list[str] = []
+
+    monkeypatch.setattr(upgrade, "capture", lambda settings, **kwargs: before)
+    monkeypatch.setattr(upgrade, "write_snapshot", lambda settings, state: Path("/tmp/s.json"))
+    monkeypatch.setattr(image_ops, "build_load_path_images", lambda settings: calls.append("build"))
+    monkeypatch.setattr(image_ops, "load", lambda settings: calls.append("load"))
+    monkeypatch.setattr(upgrade, "kube", lambda settings, *args, **kwargs: calls.append("retire") or "")
+    monkeypatch.setattr(deploy_ops, "deploy", lambda settings, **kwargs: calls.append("deploy"))
+    monkeypatch.setattr(upgrade, "verify_images", lambda settings: calls.append("verify"))
+
+    upgrade.upgrade(Settings(operator_repo=str(checkout)))
+
+    assert calls == ["build", "load", "retire", "deploy", "verify"]
+
+
 def test_a_no_op_upgrade_stops_before_building_anything(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     checkout = _checkout(tmp_path / "same")
     running = {
