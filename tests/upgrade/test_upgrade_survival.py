@@ -244,17 +244,28 @@ def _describe(state: Resource | Workload | None) -> list[str]:
 def test_the_kept_workloads_are_healthy(
     before: Snapshot, apps_client: client.AppsV1Api, core_client: client.CoreV1Api
 ) -> None:
-    """Each kept Deployment is Available, at its desired replicas, with every container ready.
+    """Each kept Deployment that was healthy stays Available, at its replicas, every container ready.
 
-    The regression rules compare replica counts; this is the same assertion the component
-    checks make about the Deployments they own, pointed at the ones the *previous* operator
-    created, so a pod that is crash-looping or not ready names itself here.
+    The regression rules compare every recorded Deployment for lost ready replicas - a
+    short-of-replicas one included - so this absolute check is pointed only at the ones
+    that were healthy before the upgrade: a Deployment the previous operator never got
+    ready on Kind is the cluster's state, and unchanged would fail a check that asks for
+    more than the upgrade started with.
     """
     deployments = [workload for workload in before.workloads if workload.kind == "Deployment"]
     if not deployments:
         pytest.skip("the previous operator created no operand Deployment, so there is nothing to compare")
-    LOGGER.info("checking %d kept Deployment(s)", len(deployments))
-    for workload in deployments:
+    already_unhealthy = [workload for workload in deployments if not workload.healthy]
+    if already_unhealthy:
+        LOGGER.warning(
+            "not asserting health for %s: they were already short of a ready replica before the upgrade",
+            ", ".join(workload.key for workload in already_unhealthy),
+        )
+    healthy = [workload for workload in deployments if workload.healthy]
+    if not healthy:
+        pytest.skip("no kept Deployment was healthy before the upgrade, so there is nothing to compare")
+    LOGGER.info("checking %d kept Deployment(s) that were healthy", len(healthy))
+    for workload in healthy:
         assert_deployment_healthy(
             apps_client=apps_client,
             core_client=core_client,
