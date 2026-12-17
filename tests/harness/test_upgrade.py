@@ -641,6 +641,28 @@ def test_an_operand_that_was_already_degraded_is_not_a_regression() -> None:
     assert resource_regressions(was, current) == []
 
 
+def test_a_bad_condition_that_appeared_out_of_nowhere_is_a_failure() -> None:
+    """The loop reads what the snapshot held, so a new Error must be checked on its own."""
+    was = _resource("service", kind="TrustyAIService", conditions={"Ready": "False"})
+    current = _resource("service", kind="TrustyAIService", conditions={"Ready": "False", "Error": "True"})
+
+    assert resource_regressions(was, current) == ["TrustyAIService tenant/service condition Error was absent, now True"]
+
+
+def test_a_good_condition_that_appeared_is_not_a_failure() -> None:
+    was = _resource("service", kind="TrustyAIService", conditions={"Ready": "False"})
+    current = _resource("service", kind="TrustyAIService", conditions={"Ready": "True"})
+
+    assert resource_regressions(was, current) == []
+
+
+def test_a_bad_condition_that_was_true_and_stays_true_is_not_a_regression() -> None:
+    was = _resource("service", kind="TrustyAIService", conditions={"Error": "True"})
+    current = _resource("service", kind="TrustyAIService", conditions={"Error": "True"})
+
+    assert resource_regressions(was, current) == []
+
+
 def test_an_operand_that_became_monitoring_degraded_is_a_failure() -> None:
     """The seed check requires `MonitoringDegraded=False`, so it reads the other way round too."""
     was = _resource("evalhub", conditions={"MonitoringDegraded": "False"})

@@ -237,6 +237,13 @@ def resource_regressions(was: Resource, current: Resource | None) -> list[str]:
             continue
         if now != TRUE_CONDITION:
             problems.append(f"{was.key} condition {name} was {TRUE_CONDITION}, now {now or 'absent'}")
+    # A bad condition the previous resource never reported is a regression too: the loop
+    # above only reads what the snapshot held, so `Error=True` appearing on an object that
+    # had no Error condition would otherwise pass unnoticed. A good condition turning up
+    # is new behaviour, not a loss, so only the bad-when-true names are checked.
+    for name in sorted(set(current.conditions) - set(was.conditions)):
+        if name in BAD_WHEN_TRUE and current.conditions[name] == TRUE_CONDITION:
+            problems.append(f"{was.key} condition {name} was absent, now {TRUE_CONDITION}")
     for path in sorted(set(was.spec) - set(current.spec)):
         problems.append(f"{was.key} lost {path}")
     return problems
