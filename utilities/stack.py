@@ -30,6 +30,7 @@ from utilities.trustyai import (
     MODULE_KIND,
     WORKLOAD_OPERATOR_DEPLOYMENT,
     apply_module,
+    ensure_module,
     module_api_version,
     point_conversion_webhooks_at_ca,
     wait_for_rendered_workload,
@@ -40,8 +41,14 @@ from utilities.trustyai import (
 LOGGER = logging.getLogger(__name__)
 
 
-def bring_up() -> None:
-    """Apply the module resource, then wait until the stack under it is the one this run asked for."""
+def bring_up(*, adopt: bool = False) -> None:
+    """Apply the module resource, then wait until the stack under it is the one this run asked for.
+
+    `adopt` creates the module only when it is absent and leaves an existing spec alone:
+    the upgrade path runs this way, because converging the spec on what a fresh install
+    needs would reconfigure what the previous operator had - an upgrade moves the
+    operators, not the operands' configuration. A plain `up`/`deploy` keeps converging.
+    """
     context = context_from_env()
     namespace = namespace_from_env()
     LOGGER.info("bringing the TrustyAI module resource up on context %s in namespace %s", context, namespace)
@@ -50,7 +57,10 @@ def bring_up() -> None:
     dynamic_client = DynamicClient(api_client)
 
     api_version = module_api_version(api_client)
-    apply_module(dynamic_client, api_version)
+    if adopt:
+        ensure_module(dynamic_client, api_version)
+    else:
+        apply_module(dynamic_client, api_version)
     wait_for_workload_operator(apps_client, namespace)
     wait_for_rendered_workload(apps_client, namespace)
     wait_for_deployment_available(apps_client, WORKLOAD_OPERATOR_DEPLOYMENT, namespace, core_client=core_client)

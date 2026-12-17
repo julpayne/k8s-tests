@@ -316,14 +316,18 @@ def point_conversion_webhooks(settings: Settings) -> None:
     info("pointed the TrustyAI and EvalHub conversion webhooks at the seeded CA")
 
 
-def bring_up(settings: Settings) -> None:
-    """Apply the module resource and wait for the workload operator it deploys."""
+def bring_up(settings: Settings, *, adopt_module: bool = False) -> None:
+    """Apply the module resource and wait for the workload operator it deploys.
+
+    `adopt_module` creates the module only when it is absent and leaves an existing spec
+    alone, which is what an upgrade needs; a plain deploy keeps converging the spec.
+    """
     from utilities import stack
 
     settings.export()
     info("applying the TrustyAI module resource and waiting for the workload operator")
     try:
-        stack.bring_up()
+        stack.bring_up(adopt=adopt_module)
     except (pytest.skip.Exception, pytest.fail.Exception) as exc:
         raise HarnessError(str(exc)) from exc
     except ApiException as exc:
@@ -434,8 +438,13 @@ def deploy_single(settings: Settings, workdir: Path) -> None:
     )
 
 
-def deploy(settings: Settings, *, next_step: bool = True) -> None:
-    """Deploy the layout the checkout has, and wait for the operator it runs."""
+def deploy(settings: Settings, *, next_step: bool = True, adopt_module: bool = False) -> None:
+    """Deploy the layout the checkout has, and wait for the operator it runs.
+
+    `adopt_module` is the upgrade path: the module resource is created only when it is
+    absent, and an existing one keeps the spec it had, because reconfiguring it is not
+    the upgrade's to do.
+    """
     # Refuse an invalid TIMEOUT before the namespace, the CRDs or the image record change.
     duration_arg(settings.timeout)
     arch.require_operator_repo(settings)
@@ -459,7 +468,7 @@ def deploy(settings: Settings, *, next_step: bool = True) -> None:
     else:
         # The module resource, the workload operator it deploys and the webhook CA all
         # come from the stack bring-up.
-        bring_up(settings)
+        bring_up(settings, adopt_module=adopt_module)
 
     stamp_record(settings, with_deployed_values(settings, kept) if kept is not None else deployed_record(settings))
     info(f"TrustyAI is deployed in namespace {settings.namespace} ({layout} layout)")

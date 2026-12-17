@@ -348,7 +348,10 @@ def upgrade(settings: Settings, *, verify: bool = True) -> Settings:
     # built and loaded: a build failure must leave the running stack as it was, or a
     # retry finds neither operator and has nothing to upgrade.
     retire_previous_operator(planned, before)
-    deploy_ops.deploy(planned)
+    # The module resource is adopted, not converged: an existing spec (someone's
+    # enabledServices choice) is the previous operator's configuration, and the upgrade
+    # must replace the operators without reconfiguring what they operate on.
+    deploy_ops.deploy(planned, adopt_module=True)
     if verify:
         verify_images(planned)
     info(f"TrustyAI is upgraded in namespace {planned.namespace} to {planned.tag}")

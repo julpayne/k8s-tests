@@ -405,13 +405,16 @@ def test_the_upgrade_builds_loads_and_deploys_under_the_new_tag(
     calls: list[str] = []
     seen: list[str] = []
     written: list[Snapshot] = []
+    deployed: list[dict] = []
 
     monkeypatch.setattr(upgrade, "capture", lambda settings, **kwargs: before)
     monkeypatch.setattr(upgrade, "write_snapshot", lambda settings, state: written.append(state) or Path("/tmp/s.json"))
     monkeypatch.setattr(image_ops, "build_load_path_images", lambda settings: calls.append("build"))
     monkeypatch.setattr(image_ops, "load", lambda settings: calls.append("load"))
     monkeypatch.setattr(
-        deploy_ops, "deploy", lambda settings, **kwargs: (calls.append("deploy"), seen.append(settings.tag))
+        deploy_ops,
+        "deploy",
+        lambda settings, **kwargs: (calls.append("deploy"), seen.append(settings.tag), deployed.append(kwargs)),
     )
     monkeypatch.setattr(upgrade, "verify_images", lambda settings: calls.append("verify"))
 
@@ -421,6 +424,8 @@ def test_the_upgrade_builds_loads_and_deploys_under_the_new_tag(
     assert planned.tag.startswith("upgrade-")
     assert seen == [planned.tag]
     assert written and written[0] is before
+    # The module resource is adopted rather than converged: an existing spec is left alone.
+    assert deployed == [{"adopt_module": True}]
 
 
 def test_a_single_to_modular_upgrade_retires_the_operator_after_the_images_are_loaded(
