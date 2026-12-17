@@ -59,12 +59,21 @@ pytestmark = [
     pytest.mark.usefixtures("modular_trustyai_architecture", "trustyai_module"),
 ]
 
+# The individual checks that are worth running after an upgrade carry `upgrade`; the ones
+# whose assertion depends on which operands exist do not. `test_trustyai_module_cr_ready`
+# is the reason for the distinction: the module's `Ready` aggregates the health of every
+# enabled service's operand, so it is False whenever a TrustyAIService is on the cluster -
+# which on Kind one always is, because it wants a Route. An upgrade run keeps exactly such
+# an operand, so that check belongs to a fresh install and not to an upgrade.
 
+
+@pytest.mark.upgrade
 def test_trustyai_module_crd_exists(api_client: client.ApiClient) -> None:
     """Given TrustyAI is enabled, the module CRD is installed."""
     assert crd_exists(api_client, MODULE_CRD_NAME), f"CRD {MODULE_CRD_NAME} does not exist on the cluster"
 
 
+@pytest.mark.upgrade
 def test_trustyai_module_operator_deployment_available(
     apps_client: client.AppsV1Api, core_client: client.CoreV1Api, namespace: str
 ) -> None:
@@ -77,6 +86,7 @@ def test_trustyai_module_operator_deployment_available(
     )
 
 
+@pytest.mark.upgrade
 def test_trustyai_workload_operator_deployment_available(
     apps_client: client.AppsV1Api, core_client: client.CoreV1Api, namespace: str
 ) -> None:
@@ -157,6 +167,7 @@ def test_module_reports_an_installed_serving_api(dynamic_client: DynamicClient, 
     )
 
 
+@pytest.mark.upgrade
 def test_module_operator_runs_the_built_image(apps_client: client.AppsV1Api, namespace: str) -> None:
     """The module operator runs the image the harness built, when the run came through `k8s-tests test`."""
     expected = expected_image_from_env(MODULE_IMAGE_VAR)

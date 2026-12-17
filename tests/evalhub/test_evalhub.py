@@ -132,8 +132,13 @@ def test_evalhub_instance_reads_through_both_versions(
     )
 
 
+@pytest.mark.upgrade_seed
 def test_evalhub_instance_reports_ready(evalhub_instance: dict[str, Any]) -> None:
-    """The operator reconciled the instance the tests created: Ready, monitoring not degraded."""
+    """The operator reconciled the instance the tests created: Ready, monitoring not degraded.
+
+    `upgrade_seed`: the instance is what an upgrade run carries across (`--keep-resources`
+    keeps it), and `tests/upgrade/` then asserts the new operator left it alone.
+    """
     LOGGER.info("evalhub conditions: %s", describe_evalhub_conditions(evalhub_instance))
 
     assert evalhub_condition(evalhub_instance, CONDITION_READY) == "True", (
@@ -242,6 +247,7 @@ def test_evalhub_tenant_namespace_gets_its_config_maps(
     )
 
 
+@pytest.mark.upgrade_seed
 def test_evalhub_health_endpoint(
     kube_context: str, evalhub_instance: dict[str, Any], evalhub_instance_namespace: str
 ) -> None:

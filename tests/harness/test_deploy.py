@@ -268,11 +268,60 @@ def test_the_single_layout_points_the_conversion_webhooks(monkeypatch, tmp_path)
     monkeypatch.setattr(deploy_module, "apply_external_crds", lambda settings: order.append("crds"))
     monkeypatch.setattr(deploy_module, "deploy_single", lambda settings, path: order.append("single"))
     monkeypatch.setattr(deploy_module, "point_conversion_webhooks", lambda settings: order.append("webhooks"))
-    monkeypatch.setattr(deploy_module, "bring_up", lambda settings: order.append("bring-up"))
+    monkeypatch.setattr(deploy_module, "bring_up", lambda settings, **kwargs: order.append("bring-up"))
     monkeypatch.setattr(deploy_module, "stamp_record", lambda settings, kept: None)
 
     deploy_module.deploy(Settings(), next_step=False)
     assert order == ["namespace", "crds", "single", "webhooks"]
+
+
+def test_an_adopting_deploy_threads_the_adoption_into_the_stack_bring_up(monkeypatch, tmp_path):
+    """`deploy(..., adopt_module=True)` is what the upgrade runs: an existing module keeps its spec."""
+    from harness import arch
+    from harness import deploy as deploy_module
+
+    brought: list[dict] = []
+    monkeypatch.setattr(arch, "require_operator_repo", lambda settings: tmp_path)
+    monkeypatch.setattr(arch, "operator_arch", lambda settings: arch.ARCH_MODULAR)
+    monkeypatch.setattr(deploy_module, "keep_used_images", lambda settings: None)
+    monkeypatch.setattr(deploy_module, "ensure_namespace", lambda settings: None)
+    monkeypatch.setattr(deploy_module, "apply_external_crds", lambda settings: None)
+    monkeypatch.setattr(deploy_module, "deploy_modular", lambda settings, path: None)
+    monkeypatch.setattr(deploy_module, "bring_up", lambda settings, **kwargs: brought.append(kwargs))
+    monkeypatch.setattr(deploy_module, "stamp_record", lambda settings, kept: None)
+
+    deploy_module.deploy(Settings(operator_repo=str(tmp_path)), next_step=False, adopt_module=True)
+
+    assert brought == [{"adopt_module": True}]
+
+
+def test_the_stack_bring_up_adopts_the_module_only_when_asked(monkeypatch):
+    """`adopt=True` uses ensure_module, so an existing module spec is left alone; a plain one converges."""
+    from utilities import stack
+
+    class Core:
+        api_client = object()
+
+    core = Core()
+    applied: list[str] = []
+    monkeypatch.setattr(stack, "context_from_env", lambda: "kind-trustyai")
+    monkeypatch.setattr(stack, "namespace_from_env", lambda: "system")
+    monkeypatch.setattr(stack, "load_clients", lambda context: (core, object()))
+    monkeypatch.setattr(stack, "DynamicClient", lambda api_client: "dynamic")
+    monkeypatch.setattr(stack, "module_api_version", lambda api_client: "v1")
+    monkeypatch.setattr(stack, "apply_module", lambda dynamic_client, api_version: applied.append("converge"))
+    monkeypatch.setattr(stack, "ensure_module", lambda dynamic_client, api_version: applied.append("adopt"))
+    monkeypatch.setattr(stack, "wait_for_workload_operator", lambda apps_client, namespace: None)
+    monkeypatch.setattr(stack, "wait_for_rendered_workload", lambda apps_client, namespace: None)
+    monkeypatch.setattr(stack, "wait_for_deployment_available", lambda *args, **kwargs: None)
+    monkeypatch.setattr(stack, "webhook_ca_bundle", lambda core_client, namespace: "ca")
+    monkeypatch.setattr(stack, "point_conversion_webhooks_at_ca", lambda api_client, bundle: None)
+
+    stack.bring_up(adopt=True)
+    assert applied == ["adopt"]
+
+    stack.bring_up()
+    assert applied == ["adopt", "converge"]
 
 
 def test_the_single_layout_hands_over_every_operand_image_it_was_given():

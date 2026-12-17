@@ -1,0 +1,60 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 972 660" width="972" height="660" role="img" aria-label="An upgrade run: seed the operands with the previous checkout, replace the operator in place with a snapshot of what was there, and compare the cluster against it">
+  <defs>
+    <marker id="head" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#6c757d"/>
+    </marker>
+  </defs>
+  <text x="32" y="44" font-family="'DejaVu Sans', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="21" fill="#212529" font-weight="600" text-anchor="start">An upgrade run</text>
+  <text x="32" y="68" font-family="'DejaVu Sans', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="13" fill="#6c757d" text-anchor="start">the operator is replaced in place, and the checks prove nothing the previous one created got worse</text>
+  <rect x="32" y="96" width="276" height="138" rx="10" fill="#ffffff" stroke="#0b5ed7" stroke-width="1.6"/>
+  <circle cx="58" cy="122" r="13" fill="#0b5ed7"/>
+  <text x="58" y="126.5" font-family="'DejaVu Sans', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="13" fill="#ffffff" font-weight="600" text-anchor="middle">1</text>
+  <text x="80" y="127" font-family="'DejaVu Sans', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="13" fill="#212529" font-weight="600" text-anchor="start">deploy the previous checkout</text>
+  <text x="52" y="162" font-family="'DejaVu Sans Mono', Menlo, Consolas, monospace" font-size="11.5" fill="#343a40" text-anchor="start">k8s-tests up</text>
+  <text x="52" y="179" font-family="'DejaVu Sans Mono', Menlo, Consolas, monospace" font-size="11.5" fill="#343a40" text-anchor="start">--operator-repo &lt;previous&gt;</text>
+  <text x="52" y="202" font-family="'DejaVu Sans', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="11.5" fill="#6c757d" text-anchor="start">Kind cluster · both images built</text>
+  <text x="52" y="218" font-family="'DejaVu Sans', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="11.5" fill="#6c757d" text-anchor="start">module and workload operator running</text>
+  <rect x="348" y="96" width="276" height="138" rx="10" fill="#ffffff" stroke="#0b5ed7" stroke-width="1.6"/>
+  <circle cx="374" cy="122" r="13" fill="#0b5ed7"/>
+  <text x="374" y="126.5" font-family="'DejaVu Sans', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="13" fill="#ffffff" font-weight="600" text-anchor="middle">2</text>
+  <text x="396" y="127" font-family="'DejaVu Sans', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="13" fill="#212529" font-weight="600" text-anchor="start">seed the operands to keep</text>
+  <text x="368" y="162" font-family="'DejaVu Sans Mono', Menlo, Consolas, monospace" font-size="11.5" fill="#343a40" text-anchor="start">k8s-tests test</text>
+  <text x="368" y="179" font-family="'DejaVu Sans Mono', Menlo, Consolas, monospace" font-size="11.5" fill="#343a40" text-anchor="start">--section upgrade-seed</text>
+  <text x="368" y="202" font-family="'DejaVu Sans', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="11.5" fill="#6c757d" text-anchor="start">EvalHub instance · TrustyAIService</text>
+  <text x="368" y="218" font-family="'DejaVu Sans', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="11.5" fill="#6c757d" text-anchor="start">kept on the cluster (KEEP_RESOURCES)</text>
+  <rect x="664" y="96" width="276" height="138" rx="10" fill="#fffaf2" stroke="#b26a00" stroke-width="1.6"/>
+  <circle cx="690" cy="122" r="13" fill="#b26a00"/>
+  <text x="690" y="126.5" font-family="'DejaVu Sans', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="13" fill="#ffffff" font-weight="600" text-anchor="middle">3</text>
+  <text x="712" y="127" font-family="'DejaVu Sans', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="13" fill="#212529" font-weight="600" text-anchor="start">replace the operator in place</text>
+  <text x="684" y="162" font-family="'DejaVu Sans Mono', Menlo, Consolas, monospace" font-size="11.5" fill="#343a40" text-anchor="start">k8s-tests test --upgrade</text>
+  <text x="684" y="179" font-family="'DejaVu Sans Mono', Menlo, Consolas, monospace" font-size="11.5" fill="#343a40" text-anchor="start">--operator-repo &lt;new&gt;</text>
+  <text x="684" y="202" font-family="'DejaVu Sans', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="11.5" fill="#6c757d" text-anchor="start">new checkout built as upgrade-&lt;sha&gt;</text>
+  <text x="684" y="218" font-family="'DejaVu Sans', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="11.5" fill="#6c757d" text-anchor="start">CRDs and module operator re-applied</text>
+  <path d="M 312 165.0 L 342 165.0" fill="none" stroke="#6c757d" stroke-width="1.8" marker-end="url(#head)"/>
+  <path d="M 628 165.0 L 658 165.0" fill="none" stroke="#6c757d" stroke-width="1.8" marker-end="url(#head)"/>
+  <path d="M 486.0 236 L 486.0 278" fill="none" stroke="#6c757d" stroke-width="1.8" marker-end="url(#head)" stroke-dasharray="6 4"/>
+  <text x="498.0" y="270" font-family="'DejaVu Sans', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="11" fill="#6c757d" text-anchor="start">written before anything is applied</text>
+  <rect x="272" y="282" width="428" height="92" rx="10" fill="#f8f9fa" stroke="#6c757d" stroke-width="1.6" stroke-dasharray="6 4"/>
+  <text x="292" y="312" font-family="'DejaVu Sans Mono', Menlo, Consolas, monospace" font-size="12" fill="#212529" font-weight="600" text-anchor="start">reports/upgrade-before.json</text>
+  <text x="292" y="338" font-family="'DejaVu Sans', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="11.5" fill="#6c757d" text-anchor="start">operator images · uid · status conditions · spec leaves</text>
+  <text x="292" y="356" font-family="'DejaVu Sans', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="11.5" fill="#6c757d" text-anchor="start">ready/desired replicas · container images · pod counts</text>
+  <path d="M 802.0 236 L 802.0 394" fill="none" stroke="#6c757d" stroke-width="1.8" marker-end="url(#head)"/>
+  <text x="790.0" y="386" font-family="'DejaVu Sans', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="11" fill="#6c757d" text-anchor="end">once the new images run</text>
+  <rect x="32" y="400" width="908" height="186" rx="10" fill="#f4fbf6" stroke="#1f7a45" stroke-width="1.6"/>
+  <circle cx="58" cy="426" r="13" fill="#1f7a45"/>
+  <text x="58" y="430.5" font-family="'DejaVu Sans', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="13" fill="#ffffff" font-weight="600" text-anchor="middle">4</text>
+  <text x="80" y="431" font-family="'DejaVu Sans', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="13.5" fill="#212529" font-weight="600" text-anchor="start">compare the cluster against the snapshot</text>
+  <text x="52" y="462" font-family="'DejaVu Sans Mono', Menlo, Consolas, monospace" font-size="11.5" fill="#343a40" text-anchor="start">k8s-tests test --section upgrade</text>
+  <text x="324" y="462" font-family="'DejaVu Sans', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="11.5" fill="#6c757d" text-anchor="start">(the upgrade and upgrade_survival markers)</text>
+  <text x="56" y="498" font-family="'DejaVu Sans', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="11.5" fill="#343a40" text-anchor="start">•  same object: the uid did not change</text>
+  <text x="56" y="522" font-family="'DejaVu Sans', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="11.5" fill="#343a40" text-anchor="start">•  a condition that was True is still True</text>
+  <text x="56" y="546" font-family="'DejaVu Sans', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="11.5" fill="#343a40" text-anchor="start">•  a spec field the old version wrote is still there</text>
+  <text x="502" y="498" font-family="'DejaVu Sans', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="11.5" fill="#343a40" text-anchor="start">•  Degraded / Stalled did not become True</text>
+  <text x="502" y="522" font-family="'DejaVu Sans', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="11.5" fill="#343a40" text-anchor="start">•  no workload lost a ready replica</text>
+  <text x="502" y="546" font-family="'DejaVu Sans', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="11.5" fill="#343a40" text-anchor="start">•  every namespace that had pods still has them</text>
+  <text x="56" y="572" font-family="'DejaVu Sans', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="11.5" fill="#6c757d" text-anchor="start">An operand image that changed is logged, not failed: a new operand build is the upgrade doing its job.</text>
+  <path d="M 486 588 L 486 608" fill="none" stroke="#6c757d" stroke-width="1.8" marker-end="url(#head)"/>
+  <rect x="296" y="612" width="380" height="38" rx="10" fill="#e8f5ee" stroke="#1f7a45" stroke-width="1.6"/>
+  <text x="314" y="636" font-family="'DejaVu Sans Mono', Menlo, Consolas, monospace" font-size="12" fill="#212529" font-weight="600" text-anchor="start">reports/upgrade.html</text>
+  <text x="472" y="636" font-family="'DejaVu Sans', 'Helvetica Neue', Helvetica, Arial, sans-serif" font-size="11.5" fill="#6c757d" text-anchor="start">·  one row per object kept</text>
+</svg>

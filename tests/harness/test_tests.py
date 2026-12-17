@@ -12,7 +12,7 @@ from harness.shell import HarnessError
 @pytest.mark.parametrize(
     ("section", "marker"),
     [
-        ("standard", "not adapters and not image_pull_grace and not nemo"),
+        ("standard", "not adapters and not image_pull_grace and not nemo and not upgrade_survival"),
         ("all", None),
         ("adapters", "adapters"),
         ("adapters-atif", "atif"),
@@ -24,6 +24,8 @@ from harness.shell import HarnessError
         ("isvc-free", "isvc_free"),
         ("lmeval", "lmeval"),
         ("tas-payload", "tas_payload"),
+        ("upgrade-seed", "upgrade_seed"),
+        ("upgrade", "upgrade or upgrade_survival"),
     ],
 )
 def test_each_section_names_its_marker(section, marker):
@@ -38,7 +40,8 @@ def test_an_unknown_section_is_an_error():
 def test_the_standard_section_writes_the_main_report():
     arguments, report = tests.pytest_arguments(Settings(), section="standard", marker=None, select=(), report=None)
     assert report == Settings().report_path
-    assert "-m" in arguments and "not adapters and not image_pull_grace and not nemo" in arguments
+    expected = "not adapters and not image_pull_grace and not nemo and not upgrade_survival"
+    assert "-m" in arguments and expected in arguments
     assert f"--html={Settings().report_path}" in arguments
     assert "--self-contained-html" in arguments
 
@@ -66,6 +69,73 @@ def test_the_mteb_section_writes_its_own_report():
 def test_the_pyrit_section_writes_its_own_report():
     _, report = tests.pytest_arguments(Settings(), section="adapters-pyrit", marker=None, select=(), report=None)
     assert report == Settings().adapters_pyrit_report_path
+
+
+def test_the_upgrade_section_writes_its_own_report():
+    """An upgrade run's report does not overwrite the one a standard run leaves."""
+    arguments, report = tests.pytest_arguments(Settings(), section="upgrade", marker=None, select=(), report=None)
+    assert report == Settings().upgrade_report_path
+    assert "upgrade or upgrade_survival" in arguments
+
+
+def test_the_seed_section_writes_its_own_report():
+    """The operands an upgrade compares against are seeded into a report of their own."""
+    arguments, report = tests.pytest_arguments(Settings(), section="upgrade-seed", marker=None, select=(), report=None)
+    assert report == Settings().upgrade_seed_report_path
+    assert "upgrade_seed" in arguments
+
+
+def test_the_seed_section_keeps_what_it_creates(monkeypatch):
+    """A seed run that deleted its operands would leave the upgrade with nothing to compare."""
+    exported: list[bool] = []
+
+    def fake_run(arguments, **kwargs):
+        return type("Result", (), {"returncode": 0})()
+
+    monkeypatch.setattr(tests, "run", fake_run)
+    monkeypatch.setattr(Settings, "export", lambda self: exported.append(self.keep_resources))
+
+    result = tests.run_tests(
+        Settings(), section="upgrade-seed", marker=None, select=(), report=None, keep_resources=False
+    )
+
+    assert result == 0
+    assert exported == [True]
+
+
+def test_the_upgrade_section_compares_against_the_recorded_images(tmp_path):
+    """After a rebuild, or on a host whose TAG moved on, the snapshot is the only truth."""
+    from utilities.upgrade import Operator, Snapshot
+
+    path = tmp_path / "upgrade-before.json"
+    Snapshot(
+        tag="upgrade-abc1234",
+        targets={
+            "trustyai-service-operator-controller-manager": "localhost/trustyai-service-operator:upgrade-abc1234",
+            "trustyai-operator-module-controller-manager": "localhost/trustyai-operator-module:upgrade-abc1234",
+        },
+        operators=(Operator(name="trustyai-service-operator-controller-manager", image="localhost/op:dev"),),
+    ).write(path)
+
+    settings = tests.settings_for_upgrade(Settings(upgrade_snapshot_file=str(path), tag="dev"))
+
+    assert settings.workload_img == "localhost/trustyai-service-operator:upgrade-abc1234"
+    assert settings.module_img == "localhost/trustyai-operator-module:upgrade-abc1234"
+
+
+def test_the_upgrade_section_without_a_snapshot_keeps_the_environment(tmp_path):
+    settings = Settings(upgrade_snapshot_file=str(tmp_path / "absent.json"), tag="dev")
+
+    assert tests.settings_for_upgrade(settings) == settings
+
+
+def test_the_upgrade_section_refuses_an_unreadable_snapshot(tmp_path):
+    """A record that cannot be parsed must fail the run, not quietly skip the comparison."""
+    path = tmp_path / "upgrade-before.json"
+    path.write_text("{truncated")
+
+    with pytest.raises(HarnessError, match="not valid JSON"):
+        tests.settings_for_upgrade(Settings(upgrade_snapshot_file=str(path), tag="dev"))
 
 
 def test_a_report_named_outright_wins():

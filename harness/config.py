@@ -43,6 +43,11 @@ DEFAULT_TRUSTYAI_SERVICE_IMG = "quay.io/trustyai/trustyai-service:latest"
 DEFAULT_IMAGE_TAG = "dev"
 DEFAULT_REGISTRY_PORT = "5005"
 DEFAULT_IMAGES_ENV_FILE = "reports/images.env"
+DEFAULT_UPGRADE_SNAPSHOT_FILE = "reports/upgrade-before.json"
+
+# The settings whose value is written to the checks as an absolute path, so a run
+# started from another directory reads the same file the harness wrote.
+ABSOLUTIZED_FIELDS = ("images_env_file", "upgrade_snapshot_file")
 
 # OpenShell gateway pins. The chart and the Go SDK are pinned to the same version;
 # the Agent Sandbox manifest is pinned to an explicit release, never
@@ -347,6 +352,28 @@ SETTINGS: tuple[Setting, ...] = (
         help="HTML report the adapters-lmeval section writes, so it does not overwrite the other ones",
     ),
     Setting(
+        field="upgrade_seed_report_file",
+        envvar="UPGRADE_SEED_REPORT_FILE",
+        default="reports/upgrade-seed.html",
+        help="HTML report the upgrade-seed section writes, so it does not overwrite the other ones",
+    ),
+    Setting(
+        field="upgrade_report_file",
+        envvar="UPGRADE_REPORT_FILE",
+        default="reports/upgrade.html",
+        help="HTML report the upgrade section writes, so it does not overwrite the other ones",
+    ),
+    Setting(
+        field="upgrade_snapshot_file",
+        envvar="UPGRADE_SNAPSHOT",
+        default=DEFAULT_UPGRADE_SNAPSHOT_FILE,
+        kind="file",
+        help=(
+            "file an upgrade writes what the previous operator ran and created into, and the upgrade checks "
+            "read back (UPGRADE_SNAPSHOT)"
+        ),
+    ),
+    Setting(
         field="pytest_args",
         envvar="PYTEST_ARGS",
         default="",
@@ -533,6 +560,9 @@ class Settings:
     adapters_mteb_report_file: str = "reports/adapters-mteb.html"
     adapters_pyrit_report_file: str = "reports/adapters-pyrit.html"
     adapters_lmeval_report_file: str = "reports/adapters-lmeval.html"
+    upgrade_report_file: str = "reports/upgrade.html"
+    upgrade_seed_report_file: str = "reports/upgrade-seed.html"
+    upgrade_snapshot_file: str = DEFAULT_UPGRADE_SNAPSHOT_FILE
     pytest_args: str = ""
     registry_port: str = DEFAULT_REGISTRY_PORT
     evalhub_repo: str = ""
@@ -592,7 +622,15 @@ class Settings:
     @property
     def images_env_path(self) -> Path:
         """The image record: absolute, relative to the checkout, else relative to the caller."""
-        path = Path(self.images_env_file).expanduser()
+        return self._file_path(self.images_env_file)
+
+    @property
+    def upgrade_snapshot_path(self) -> Path:
+        """The upgrade snapshot: absolute, relative to the checkout, else relative to the caller."""
+        return self._file_path(self.upgrade_snapshot_file)
+
+    def _file_path(self, value: str) -> Path:
+        path = Path(value).expanduser()
         if path.is_absolute():
             return path
         root = repository_root() or Path.cwd()
@@ -622,6 +660,14 @@ class Settings:
     @property
     def adapters_lmeval_report_path(self) -> Path:
         return Path(self.adapters_lmeval_report_file).expanduser()
+
+    @property
+    def upgrade_report_path(self) -> Path:
+        return Path(self.upgrade_report_file).expanduser()
+
+    @property
+    def upgrade_seed_report_path(self) -> Path:
+        return Path(self.upgrade_seed_report_file).expanduser()
 
     def with_updates(self, **updates: Any) -> Settings:
         """These settings with some values replaced; the values other ones derive from follow them."""
@@ -674,9 +720,9 @@ class Settings:
             value = getattr(self, setting.field)
             if setting.kind == "flag":
                 os.environ[setting.envvar] = "1" if value else ""
-            elif setting.field == "images_env_file":
-                # Absolute, so a run from another directory reads the same record.
-                os.environ[setting.envvar] = str(self.images_env_path)
+            elif setting.field in ABSOLUTIZED_FIELDS:
+                # Absolute, so a run from another directory reads the same file.
+                os.environ[setting.envvar] = str(self._file_path(str(value)))
             else:
                 os.environ[setting.envvar] = str(value)
         os.environ[KEEP_RESOURCES_VAR] = "1" if self.keep_resources else ""
@@ -711,6 +757,7 @@ def is_deployed_record(path: Path) -> bool:
 
 
 __all__ = [
+    "ABSOLUTIZED_FIELDS",
     "DEFAULT_AGENT_SANDBOX_MANIFEST",
     "DEFAULT_IMAGES_ENV_FILE",
     "DEFAULT_IMAGE_TAG",
@@ -718,6 +765,7 @@ __all__ = [
     "DEFAULT_OPENSHELL_CHART_VERSION",
     "DEFAULT_REGISTRY_PORT",
     "DEFAULT_TRUSTYAI_SERVICE_IMG",
+    "DEFAULT_UPGRADE_SNAPSHOT_FILE",
     "IMAGE_RECORD_VARS",
     "IMAGES_ENV_DEPLOYED_MARKER",
     "KEEP_RESOURCES_VAR",

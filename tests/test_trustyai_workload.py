@@ -33,7 +33,7 @@ from utilities.trustyai import (
 
 LOGGER = logging.getLogger(__name__)
 
-pytestmark = [pytest.mark.workload, pytest.mark.usefixtures("trustyai_module")]
+pytestmark = [pytest.mark.workload, pytest.mark.upgrade, pytest.mark.usefixtures("trustyai_module")]
 
 
 def _workload_operator_image(apps_client: client.AppsV1Api, namespace: str) -> str:

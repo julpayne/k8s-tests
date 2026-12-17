@@ -446,7 +446,14 @@ def workload_namespaces(core_client: client.CoreV1Api) -> Iterator[Callable[...,
     def create(request: pytest.FixtureRequest, prefix: str = "trustyai-workload") -> str:
         name = f"{prefix}-{uuid.uuid4().hex[:6]}"
         create_namespace(core_client, name)
-        request.addfinalizer(lambda: release_namespace(core_client, name))
+        if keep_resources():
+            # A kept workload is what an upgrade run compares against: the resource the
+            # previous operator reconciled, its operand and the namespace holding both.
+            LOGGER.warning(
+                "KEEP_RESOURCES is set: leaving workload namespace %s on the cluster with what it holds", name
+            )
+        else:
+            request.addfinalizer(lambda: release_namespace(core_client, name))
         LOGGER.info("created workload namespace %s", name)
         return name
 

@@ -141,6 +141,7 @@ def test_service_reports_the_components_kind_does_not_provide(
 
 
 @pytest.mark.service
+@pytest.mark.upgrade_seed
 @release(min="3.6")
 @pytest.mark.usefixtures("modular_trustyai_architecture")
 def test_service_operand_is_rolled_out(
