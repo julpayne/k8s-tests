@@ -135,6 +135,28 @@ def test_an_upgrade_run_refuses_to_be_a_chaos_run(runner):
     assert "separately" in result.output
 
 
+def test_an_unusable_selection_is_refused_before_the_cluster_is_upgraded(runner, monkeypatch):
+    """`--upgrade` with two adapter flags must fail before anything is applied."""
+    upgraded: list[Settings] = []
+    monkeypatch.setattr(upgrade, "upgrade", lambda settings: upgraded.append(settings) or settings)
+
+    result = runner.invoke(cli.cli, ["test", "--upgrade", "--adapter-atif", "--adapter-mteb"], obj=None)
+
+    assert result.exit_code != 0
+    assert "more than one adapter" in result.output
+    assert upgraded == []
+
+
+def test_an_adapter_flag_and_a_section_are_refused_before_the_cluster_is_upgraded(runner, monkeypatch):
+    upgraded: list[Settings] = []
+    monkeypatch.setattr(upgrade, "upgrade", lambda settings: upgraded.append(settings) or settings)
+
+    result = runner.invoke(cli.cli, ["test", "--upgrade", "--adapter-atif", "--section", "evalhub"], obj=None)
+
+    assert result.exit_code != 0
+    assert upgraded == []
+
+
 def test_every_adapter_section_has_a_flag_of_its_own(runner):
     """`--adapter-<name>` is offered for exactly the adapters that have a section."""
     output = invoke(runner, "test", "--help").output

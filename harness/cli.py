@@ -408,12 +408,16 @@ def test(
     """
     if chaos and upgrade_run:
         raise HarnessError("--chaos deletes operator pods and --upgrade replaces the operator: run them separately")
+    # The selection is resolved before the cluster changes: an unusable combination of
+    # --section and --adapter flags has to refuse the run before the upgrade applies
+    # anything, or a typo would leave a half-upgraded stack and no checks run.
+    chosen = section_for(section, adapter, upgrade=upgrade_run)
     if upgrade_run:
         settings = upgrade_ops.upgrade(settings)
     sys.exit(
         test_ops.run_tests(
             settings,
-            section=section_for(section, adapter, upgrade=upgrade_run),
+            section=chosen,
             marker=marker,
             select=select,
             report=report,
