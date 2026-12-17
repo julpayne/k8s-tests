@@ -1572,7 +1572,7 @@ nothing wrong. What the checks assert is that nothing got worse:
 | --- | --- |
 | the object is still the same object | gone, or a different UID (recreated) |
 | a condition that was `True` is still `True` | `Ready`/`Available`/`ProvisioningSucceeded` went `False` or vanished |
-| a "bad when true" condition is still not `True` | `Degraded`/`Stalled`/`Error` appeared |
+| a "bad when true" condition is still not `True` | `Degraded`/`MonitoringDegraded`/`Stalled`/`Error` appeared |
 | every spec leaf the previous version wrote is still there | a field the new CRD or operator dropped |
 | no workload lost a ready replica | `2/2` became `1/2` |
 | every namespace that had pods still has them | a workload disappeared, or a container is crash-looping or cannot pull |
