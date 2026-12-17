@@ -33,7 +33,7 @@ from typing import Any
 from harness import deploy as deploy_ops
 from harness import images as image_ops
 from harness.arch import deploys_module_operator, operator_arch, operator_repo, require_operator_repo
-from harness.cluster import kube
+from harness.cluster import kube, kube_result
 from harness.config import DEFAULT_IMAGE_TAG, Settings
 from harness.shell import HarnessError, info, output, warn
 from utilities.trustyai import MODULE_OPERATOR_DEPLOYMENT, WORKLOAD_OPERATOR_DEPLOYMENT
@@ -80,15 +80,40 @@ def _items(
     elif namespace is not None:
         args += ["-n", namespace]
     args += ["-o", "json"]
-    listed = kube(settings, *args, check=False, capture=True)
-    if not listed:
-        return []
-    try:
-        payload = json.loads(listed)
-    except json.JSONDecodeError:
+    payload = _read_json(settings, resource, *args)
+    if payload is None:
         return []
     items = payload.get("items")
     return [item for item in items if isinstance(item, dict)] if isinstance(items, list) else []
+
+
+#: What kubectl says when the object or the resource type is confirmed absent. Anything
+#: else - a connection the cluster refused, a permission the client lacks, a conversion
+#: the webhook rejects - is a failed read, not an empty cluster.
+ABSENT_ERRORS = ("(NotFound)", "doesn't have a resource type")
+
+
+def _read_json(settings: Settings, what: str, *args: object) -> dict[str, Any] | None:
+    """One kubectl get as parsed JSON, or None when the cluster confirms absence.
+
+    A get that fails because the object or the resource type is not there is an answer:
+    the module CRD does not exist on a pre-module layout, and a Deployment that was never
+    deployed reads back the same way. Any other failure stops the capture, because
+    reading it as absence would silently shrink the snapshot the survival checks compare
+    against - a listing that could not run is not proof the objects are not there.
+    """
+    result = kube_result(settings, *args)
+    error = (result.stderr or "").strip()
+    if result.returncode != 0:
+        if any(reason in error for reason in ABSENT_ERRORS):
+            return None
+        raise HarnessError(
+            f"reading {what} on {settings.kube_context} failed with exit status {result.returncode}: {error[:400]}"
+        )
+    try:
+        return json.loads(result.stdout or "")
+    except json.JSONDecodeError as exc:
+        raise HarnessError(f"reading {what} on {settings.kube_context} produced unreadable JSON: {exc}") from exc
 
 
 def _metadata(item: dict[str, Any]) -> dict[str, Any]:
@@ -107,14 +132,17 @@ def _first_image(item: dict[str, Any]) -> str:
 
 def operator_state(settings: Settings, name: str) -> Operator | None:
     """The named operator Deployment as it runs now, or None when it is not deployed."""
-    args: list[object] = ["-n", settings.namespace, "get", "deployment", name, "-o", "json"]
-    listed = kube(settings, *args, check=False, capture=True)
-    if not listed:
-        return None
-    try:
-        item = json.loads(listed)
-    except json.JSONDecodeError:
-        return None
+    item = _read_json(
+        settings,
+        f"deployment {name}",
+        "-n",
+        settings.namespace,
+        "get",
+        "deployment",
+        name,
+        "-o",
+        "json",
+    )
     if not isinstance(item, dict):
         return None
     image = _first_image(item)

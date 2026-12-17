@@ -232,35 +232,49 @@ class FakeCluster:
         images: dict[str, str],
         resources: dict[str, list[dict]],
         workloads: dict[str, dict[str, list[dict]]],
+        fail_with: str = "",
     ):
         self.images = images
         self.resources = resources
         self.workloads = workloads
+        self.fail_with = fail_with
         self.calls: list[list[str]] = []
 
-    def __call__(self, settings: Settings, *args: object, **kwargs: object) -> str:
+    @staticmethod
+    def _ok(stdout: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess([], 0, stdout, "")
+
+    @staticmethod
+    def _absent(what: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess([], 1, "", f"Error from server (NotFound): {what} is not found")
+
+    def __call__(self, settings: Settings, *args: object, **kwargs: object) -> subprocess.CompletedProcess[str]:
         tokens = [str(token) for token in args]
         self.calls.append(tokens)
+        if self.fail_with:
+            return subprocess.CompletedProcess([], 1, "", self.fail_with)
         index = tokens.index("get")
         resource, rest = tokens[index + 1], tokens[index + 2 :]
         if resource == "deployment":
             image = self.images.get(rest[0])
             if image is None:
-                return ""
-            return json.dumps(
-                {
-                    "metadata": {"name": rest[0], "uid": f"uid-{rest[0]}"},
-                    "spec": {"template": {"spec": {"containers": [{"image": image}]}}},
-                }
+                return self._absent(f"deployment {rest[0]}")
+            return self._ok(
+                json.dumps(
+                    {
+                        "metadata": {"name": rest[0], "uid": f"uid-{rest[0]}"},
+                        "spec": {"template": {"spec": {"containers": [{"image": image}]}}},
+                    }
+                )
             )
         if resource in self.resources:
-            return json.dumps({"items": self.resources[resource]})
+            return self._ok(json.dumps({"items": self.resources[resource]}))
         if resource in upgrade.WORKLOAD_KINDS:
             namespace = rest[rest.index("-n") + 1] if "-n" in rest else ""
-            return json.dumps({"items": self.workloads.get(namespace, {}).get(resource, [])})
+            return self._ok(json.dumps({"items": self.workloads.get(namespace, {}).get(resource, [])}))
         if resource == "pods":
-            return json.dumps({"items": [{"metadata": {"name": "pod"}}] * 2})
-        return ""
+            return self._ok(json.dumps({"items": [{"metadata": {"name": "pod"}}] * 2}))
+        return self._absent(resource)
 
 
 def _deployment(name: str, image: str, uid: str = "", ready: int = 1, desired: int = 1) -> dict:
@@ -323,7 +337,7 @@ def test_the_state_is_read_before_the_upgrade(monkeypatch: pytest.MonkeyPatch) -
             "system": {"deployments": [_deployment(WORKLOAD, "localhost/operator:dev")]},
         },
     )
-    monkeypatch.setattr(upgrade, "kube", fake)
+    monkeypatch.setattr(upgrade, "kube_result", fake)
 
     state = upgrade.capture(Settings(namespace="system"), tag="upgrade-1")
 
@@ -350,18 +364,56 @@ def test_the_state_is_read_before_the_upgrade(monkeypatch: pytest.MonkeyPatch) -
 
 def test_an_operator_that_is_not_deployed_is_not_recorded(monkeypatch: pytest.MonkeyPatch) -> None:
     fake = FakeCluster(images={WORKLOAD: "localhost/operator:dev"}, resources={}, workloads={})
-    monkeypatch.setattr(upgrade, "kube", fake)
+    monkeypatch.setattr(upgrade, "kube_result", fake)
 
     state = upgrade.capture(Settings(namespace="system"))
 
     assert state.operator_images() == {WORKLOAD: "localhost/operator:dev"}
 
 
+def test_a_crud_that_does_not_exist_is_an_empty_inventory(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A pre-module cluster has no module CRD: that is confirmed absence, not a failed read."""
+    fake = FakeCluster(images={WORKLOAD: "localhost/operator:dev"}, resources={}, workloads={})
+    monkeypatch.setattr(upgrade, "kube_result", fake)
+
+    state = upgrade.capture(Settings(namespace="system"))
+
+    assert state.resources == ()
+
+
+def test_a_failed_read_stops_the_capture_rather_than_reading_as_absence(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A listing that could not run must not shrink the snapshot the survival checks compare against."""
+    fake = FakeCluster(
+        images={WORKLOAD: "localhost/operator:dev"},
+        resources={},
+        workloads={},
+        fail_with="Error from server (Forbidden): User cannot list resource",
+    )
+    monkeypatch.setattr(upgrade, "kube_result", fake)
+
+    with pytest.raises(HarnessError, match="failed with exit status 1"):
+        upgrade.capture(Settings(namespace="system"))
+
+
+def test_an_unreadable_operator_read_is_an_error_not_a_missing_operator(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A failed module Deployment read must not bypass the downgrade guard."""
+    monkeypatch.setattr(
+        upgrade,
+        "kube_result",
+        lambda settings, *args, **kwargs: subprocess.CompletedProcess([], 1, "", "connection refused"),
+    )
+
+    with pytest.raises(HarnessError, match="failed with exit status 1"):
+        upgrade.operator_state(Settings(namespace="system"), MODULE)
+
+
 def test_the_snapshot_round_trips_through_the_file_the_checks_read(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     fake = FakeCluster(images={WORKLOAD: "localhost/operator:dev"}, resources={}, workloads={})
-    monkeypatch.setattr(upgrade, "kube", fake)
+    monkeypatch.setattr(upgrade, "kube_result", fake)
     state = upgrade.capture(Settings(namespace="system"), tag="upgrade-abc1234")
     path = tmp_path / "nested" / "upgrade-before.json"
 
